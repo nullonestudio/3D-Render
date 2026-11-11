@@ -1,205 +1,239 @@
-# Render App: Quality Pass v0.3 (AO + Realistic Reflections)
+# Render App: Texture Maps Feature v0.4
 
-> **Instructions for the AI agent:** The app now produces clean 8K renders (tiling, accumulation, tone mapping and helper hiding work). **Do not break any of that.** This pass adds the missing ingredients of a realistic render: ambient occlusion, believable reflections, soft shadows, and an optional path-traced **Ultra** mode. Read the whole file, study the reference renders, check the current state of each item in §2 before changing code (some may be half-implemented from `README_FIXES.md`), then follow the order in §9. Log every assumption and every library version you pick in `DECISIONS.md`.
+> **Instructions for the AI agent:** Add texture map support to the existing app. Do not rewrite the architecture and do not break import, tiling, helper hiding, lighting modes, the material presets or undo/redo. Read this whole file, reproduce the current problem first (§1), then implement in the order given in §9. Check what already exists in the Materials panel from earlier READMEs before creating new UI. Log every assumption in `DECISIONS.md`.
 
 ## 0. Reference files (user must place these in the repo)
 
 ```
 docs/reference/
-├── expected.jpeg                        # target LOOK (different model; match lighting, AO, shadow, finish)
-├── render_8k_20261109_113148.png        # current 8K output A
-└── render_8k_20261109_113416.png        # current 8K output B
+├── textures_problem_screenshot.png      # the screenshot showing the file picker and the white model
+└── sample/                               # a test model with textures
+    ├── Circuit Board.fbx                 # the user's sample model
+    └── Circuit Board_Tex/                # its texture folder
 ```
 
-If any file is missing, ask the user to add it before starting.
+If the sample files are not present, ask the user to add them. Use them for tests T1 and T2.
 
-## 1. What "realistic" means here (measurable descriptors)
+## 1. The problem to reproduce
 
-Compared with `expected.jpeg`, the target render has:
+From the screenshot:
+1. The model is rendered **pure white and flat**. The mesh detail is there, the surface detail is not.
+2. The Import dialog is filtered to **"FBX File"**, and the user is browsing `Circuit Board_Tex`, which shows *"No items match your search."* The user cannot pick the texture images, so there is currently no way to supply them.
+3. The Properties panel has global **Roughness 0.35** and **Metalness 0.05** sliders. These will wrongly scale or kill roughness and metalness maps once textures are attached (see §4.6).
 
-1. **Ambient occlusion:** soft darkening where parts meet, inside the clip hooks, under ribs, and in recesses. Open flat areas stay bright.
-2. **Reflections with structure:** glossy and black plastic parts show soft, large, smooth highlights and gradients that clearly come from studio light sources (softboxes), not a flat uniform color.
-3. **Soft, grounded shadow:** wide penumbra, low contrast, no hard black edges.
-4. **Material finish:** plastic has a subtle satin or clear-coat sheen. Edges catch light (Fresnel), so the form reads.
-5. **No clipping, neutral color,** same as `README_FIXES.md` §6 A1 and A2.
+**Root cause (verify):** an FBX file only stores *references* (file names or paths) to its textures, unless the textures are embedded. The browser cannot read sibling files from disk. The current importer feeds only the FBX file, so `FBXLoader` cannot resolve any texture and falls back to a plain white material. This is a data-supply problem first and a UI problem second.
 
-## 2. Observed state of the current 8K renders (verify, then fix)
+**Interpretation I am making, and the user can correct it:** "Texture maps feature" means two things, in this priority order:
+1. **Automatic:** importing the FBX together with its textures (files or folder) so the model's own texture references just work.
+2. **Manual:** assigning or replacing PBR maps (base color, normal, roughness, ...) per material in the panel.
 
-| # | Observation | Consequence |
-|---|---|---|
-| Q1 | No contact darkening anywhere: clip hooks, comb ribs and panel recesses are shaded only by direct light. | Surfaces look flat and "cut out". Either AO is missing, off, or too weak. |
-| Q2 | The black parts are a uniform dark gray with no highlight gradient. The light parts show no sheen. | The material is rough and/or the environment has no structure to reflect (uniform white or a blurry gradient). A mirror-like finish in a blank environment shows nothing. |
-| Q3 | The shadow is a thin, very dark, hard-edged streak (worst in the second render, bottom-left). | `shadowSoftness` / light-jitter soft shadows are not active, or the catcher opacity is too high. |
-| Q4 | The 1:1 frame leaves roughly two thirds of the image empty. The subject is wide and short. | Most of the 8K pixels are wasted. A tight crop is worth more than extra resolution. |
-| Q5 | The background reads as white. | Confirm which background mode produced these. If it is `transparent`, that is fine. If `solid`, check the color against the expected `#454545`. |
+The automatic path delivers about 90% of the value. Do it first and make it solid.
 
-## 3. Decision: three quality modes
+## 2. Scope
 
-Rasterization with environment lighting cannot truly compute occlusion or reflections of the object on itself. Screen-space tricks approximate them. A path tracer computes them physically. So the app gets three explicit modes sharing one scene and one `RenderSettings` object:
+**In scope:** loading textures from the user's disk, resolving FBX references, a missing-texture report, automatic slot assignment by file name, manual per-material slot UI, texture transform and strength controls, correct color spaces, memory management, support in the High and Ultra render modes and in the 8K render.
 
-| Mode | Engine | Use | AO / reflections |
-|---|---|---|---|
-| **Fast** | Current raster pipeline | Viewport and quick exports | Environment reflections, no AO |
-| **High** | Raster plus GTAO plus accumulated soft shadows plus physical materials plus a structured studio environment | Default final render | Good AO, convincing environment reflections |
-| **Ultra** | Path tracer (`three-gpu-pathtracer`) | Beauty renders | Physically correct AO, reflections, soft shadows, light bounce |
+**Out of scope:** texture painting, UV editing, baking, displacement (geometry) maps, procedural textures, saving textures back into the FBX, KTX2 / DDS / TIFF / PSD formats (show a friendly "unsupported" message for them).
 
-**Challenge to consider:** for a mostly gray plastic part, the biggest perceived-quality jump comes from AO, soft shadow and a structured environment, **not** from more pixels. 4K cropped to the subject with good lighting will look better than 8K of a flat render. Make High the default and treat Ultra as the "best quality" option, not the default.
+## 3. Supported inputs
+
+| Format | Support |
+|---|---|
+| PNG, JPG/JPEG, WebP, BMP | Yes (browser-decoded) |
+| TGA | Yes, through `TGALoader`, registered with `manager.addHandler(/\.tga$/i, new TGALoader())` |
+| TIFF, PSD, DDS, KTX2 | No. Show "Unsupported texture format: name.ext" and keep going |
+
+Embedded textures inside the FBX must still work as they do now.
 
 ## 4. Required changes
 
-### 4.1 Physical materials (needed by every mode)
+### 4.1 Import UI: let the user supply textures
 
-- Convert the normalized `MeshStandardMaterial`s to `MeshPhysicalMaterial` (copy all maps and properties).
-- Add a global **Surface finish** preset and a per-material override list in a new "Materials" panel section.
+- Change the Import button's file input to accept **multiple files** (`multiple`) with `accept=".fbx,.png,.jpg,.jpeg,.webp,.bmp,.tga"`. The user can select the FBX and all its textures in one go.
+- Add an **Import folder** button (`<input type="file" webkitdirectory>`). It returns every file with a relative path.
+- Support **drag-and-drop** of files *and folders* onto the viewport (use `DataTransferItem.webkitGetAsEntry()` and walk directories recursively).
+- If several FBX files are supplied, load the first one and tell the user which one was used.
+- Add an **Add textures...** button (same multi-file input, images only) that works *after* import, for supplying missing textures later.
 
-| Preset | roughness | clearcoat | clearcoatRoughness | specularIntensity |
-|---|---|---|---|---|
-| Original (current values) | as imported | 0 | n/a | 1 |
-| Matte plastic | 0.70 | 0 | n/a | 0.8 |
-| **Satin plastic (default)** | 0.45 | 0.15 | 0.35 | 1 |
-| Glossy plastic | 0.25 | 0.6 | 0.1 | 1 |
+### 4.2 Resolve the FBX's texture references (`TextureResolver.ts`)
 
-- Add a **Finish** slider (global roughness multiplier 0.3 to 1.5) applied on top of the preset.
-- **Dark materials (black and very dark gray) must use the glossy values by default** regardless of the preset (roughness about 0.28, clearcoat 0.5). Black plastic shows reflections best, and it is the quickest way to make the render look real.
-- Per-material overrides: list each material by name with color, roughness, metalness, clearcoat. Overrides persist while the model stays loaded.
-- Keep the white-albedo clamp from `README_FIXES.md` (§3.3). Do not clamp dark colors upward.
-- Use `ior = 1.46` for plastic. Do not enable transmission unless a material is actually transparent.
+- Read the FBX as an `ArrayBuffer` and use `fbxLoader.parse(buffer, '')` instead of loading from a URL, so no path assumptions are made. **Keep the ArrayBuffer in memory** for re-parsing (§4.3).
+- Build a registry `Map<key, File>` from all supplied files. Keys, all **lower-case**:
+  - the full relative path normalized to forward slashes
+  - the base file name
+  - the base file name without extension (used as a last-resort fallback)
+- Create a `LoadingManager` and call `manager.setURLModifier(url => ...)`. In the modifier: decode percent-encoding, convert backslashes to `/`, strip any drive letter or absolute prefix, then look up by progressively shorter path suffixes, then by base file name, then by name without extension (this tolerates a texture saved as `.jpg` that the FBX calls `.png`). Return a **blob URL** for the match, or the original URL if not found.
+- FBX files often contain absolute Windows paths such as `C:\Users\...\tex.png`. The base-name fallback is what makes those work. Test it.
+- **Record every URL the loader asked for** and whether it was resolved. Surface this as the **Texture report**:
+  - "Textures: 9 found, 3 missing" with the missing file names listed
+  - a **Locate files...** button (opens the Add textures dialog) and an **Ignore** button
+- Revoke all blob URLs and clear the registry when the model is replaced.
 
-### 4.2 Studio environment (reflection quality depends on this)
+### 4.3 Adding textures after import without losing work
 
-Reflections are only as good as what there is to reflect. Add an **Environment source** selector:
+When the user supplies missing textures later:
+1. Re-parse the kept FBX ArrayBuffer with the enlarged registry.
+2. Re-apply the model's transform and every per-material override (keyed by **material name**) to the new scene.
+3. Dispose the old model completely (geometries, materials, textures).
 
-| Source | Behaviour |
+Do not require the user to re-import anything. This must be a single undoable step, or clearly non-undoable with a message.
+
+### 4.4 Texture library and color spaces (`TextureLibrary.ts`)
+
+- Central registry of decoded textures keyed by file id. Reference counting for disposal.
+- **Color space is per texture object.** The same image used as base color (sRGB) and as roughness (linear) needs two `Texture` objects. Create variants on demand and cache them.
+  - sRGB (`SRGBColorSpace`): base color, emissive
+  - Linear (`NoColorSpace`): normal, roughness, metalness, AO, opacity, height, ORM
+- Defaults for every texture: `anisotropy` from the atlas-quality setting (clamped by `renderer.capabilities.getMaxAnisotropy()`), mipmaps on, `wrapS/T = RepeatWrapping`.
+- **flipY:** textures made by `FBXLoader` use the standard `TextureLoader` behavior. Use the same for manually loaded textures (`TextureLoader` on a blob URL, `flipY = true`). If you later switch to `ImageBitmap` decoding for speed, note that WebGL ignores `flipY` for `ImageBitmap`: decode with `imageOrientation: 'flipY'` and set `texture.flipY = false`. Verify orientation with the UV checker (§7).
+- Respect `renderer.capabilities.maxTextureSize`: downscale anything larger on a canvas and warn.
+- Dispose textures on remove, on replace, and on model change.
+
+### 4.5 Automatic slot assignment (`TextureNaming.ts`)
+
+When the FBX leaves a material without maps, or when the user drops a **texture set** onto a material, classify files by name, case-insensitive, matching a token delimited by `_`, `-`, `.`, space or end of name:
+
+| Slot | Tokens |
 |---|---|
-| **Procedural studio (default)** | A small scene of emissive rectangular softboxes on a dark gray room, converted to an environment with `PMREMGenerator.fromScene`. |
-| Room | three's `RoomEnvironment`, as a quick fallback. |
-| HDRI file | User-loaded `.hdr` / `.exr`, as already implemented. |
+| Base color | `basecolor`, `base_color`, `albedo`, `diffuse`, `diff`, `color`, `col`, `bc`, `alb` |
+| Normal | `normal`, `norm`, `nrm`, `nor`, `n` (only as a final token), `normal_gl`, `normal_dx` |
+| Roughness | `roughness`, `rough`, `rgh` |
+| Metalness | `metallic`, `metalness`, `metal`, `mtl` |
+| Ambient occlusion | `ao`, `ambientocclusion`, `occlusion` |
+| ORM / ARM (packed) | `orm`, `arm`, `occlusionroughnessmetallic` |
+| Emissive | `emissive`, `emission`, `emit`, `glow` |
+| Opacity | `opacity`, `alpha`, `transparency`, `mask` |
+| Height / bump | `height`, `bump`, `disp`, `displacement` |
 
-Procedural studio requirements:
-- Default layout: one large key softbox (upper left), one strip light (right), one dim fill (low front), each emissive with intensities above 1 so reflections have real contrast.
-- Panel controls: for each softbox position/azimuth, elevation, width, height, intensity, color. Add and remove softboxes (max 6).
-- Environment visibility is independent from the background: the studio lights the scene and appears in reflections while the background stays `solid` / `transparent` (see `README_FIXES.md` §3.2).
-- Ship 2 to 3 small CC0 studio HDRIs (2K, for example from Poly Haven; record source and license in `docs/CREDITS.md`) so the HDRI option has good content out of the box. Do not downscale a loaded HDRI below 2K.
-- The same environment must feed all three modes (for Ultra, convert it to an equirectangular texture, or add the softboxes as emissive meshes; check what the path tracer supports).
+Rules:
+- Match a file to a material when the **material name** appears in the file name. If only one material exists, or one is selected in the panel, assign to it.
+- If two files claim the same slot, or a name is ambiguous, **do not guess**: show a small chooser dialog.
+- If the name contains `dx` or `directx`, preset **Flip normal Y** on. If it contains `gl` or `opengl`, preset it off.
+- Keep a **preview of the assignment** ("Base color <- circuit_BaseColor.png") before applying, with an Apply button, when the match came from a multi-file drop.
 
-### 4.3 AO and soft shadows in the High mode
+### 4.6 Per-material slots and interaction with existing settings
 
-First check what already exists from the previous pass and what is actually active. If GTAO is already wired in and the effect is invisible, find out why before adding anything new (usual causes: radius far too small or large for the model scale, intensity too low, AO pass output not blended, pass skipped in the offline path).
+Extend the Materials panel (create it if it does not exist). For the selected material show slots with a thumbnail, file name and resolution, plus Load, Drag-drop target, Clear:
 
-- **GTAO** (`GTAOPass`) in the offline renderer, enabled in High mode. Radius is relative to model size: default about 2% of the bounding-box diagonal (slider 0.5% to 6%). Intensity slider 0 to 2, default 1.
-- **Tile overscan is mandatory** for any screen-space effect: render each tile with padding (default 128 px at 8K, at least twice the AO radius in pixels) and crop it when stitching. Verify with test A6.
-- AO is applied to ambient/environment lighting only where the library allows it. If it can only multiply the final color, keep the intensity moderate so direct highlights are not crushed.
-- **Soft shadows by accumulation:** per sample, jitter the light direction inside a cone of `shadowSoftness` degrees (Vogel disc or Halton, deterministic). Default softness 4°. Combine with a catcher opacity of 0.3 (see Q3). The shadow penumbra must scale with the distance from the occluder to the ground, which jittering gives for free.
-- Optional but recommended: a faint **contact shadow** (very short-radius occlusion where an object touches the ground) so a grounded subject does not float.
-- **Reflection quality:** use the PMREM from §4.2 with `environmentIntensity` default 1.0. Do not use `envMapIntensity` hacks per material except through the override list.
-- Both AO and soft shadows are final-render features. The viewport keeps cheap shadows and optional low-quality AO (toggle, default off).
+`Base color`, `Normal`, `Roughness`, `Metalness`, `AO`, `Emissive`, `Opacity`, `Height/Bump`, and a **Packed ORM** toggle (see below).
 
-### 4.4 Ultra mode: path tracing (`three-gpu-pathtracer`)
+Material selection: a dropdown of all materials, plus a **Pick from viewport** mode (a toggle button; while active, a click selects the mesh's material via raycast, and it must not conflict with the transform gizmo or orbit controls).
 
-Add an **Ultra** option in the Quality section. It uses the `three-gpu-pathtracer` library (check its README and `examples` folder inside `node_modules` for the exact API of the installed version; **do not guess property names**).
+Slot settings (gear icon per slot):
+- **Invert** (for glossiness-to-roughness, or inverted AO). Implement through a processed copy of the texture made on a canvas, not by shader hacks.
+- **UV set** 0 or 1 for the AO slot (`texture.channel`). Default 0. Log which UV sets each mesh has. If UV set 1 is requested but missing, fall back to 0 with a warning.
+- **Packed ORM:** one texture assigned to `aoMap` (R channel), `roughnessMap` (G) and `metalnessMap` (B). three.js already reads those channels, so assign the same linear texture object to all three.
 
-Integration requirements:
-1. Pin compatible versions of `three`, `three-mesh-bvh` and `three-gpu-pathtracer` (read their peer dependency ranges). Record the choice in `DECISIONS.md`. If the installed `three` conflicts, use the version range the library supports rather than patching the library.
-2. Build the path-traced scene from the **same** scene object (model, lights, environment, ground). Sync material, light, camera and environment changes into the tracer when settings change.
-3. Build the BVH **asynchronously** with progress reported to the loading overlay (use the library's async scene setup and its worker support if available). The BVH build can freeze the page on heavy FBX files.
-4. Settings (defaults): samples preset **Draft 64 / Good 256 / Final 1024**, bounces 5, glossy filtering about 0.5 to suppress fireflies, multiple importance sampling on.
-5. Progressive display: show the path-traced image converging in the viewport (small preview) and a progress bar `sample 112/256` with Cancel. Cancel must free all GPU resources.
-6. **Memory and 8K strategy** (important): an 8K float target is roughly 530 MB (7680 x 4320) to 940 MB (1:1) and will fail on many GPUs.
-   - Query the safe maximum macro-tile size from `renderer.capabilities` and a small allocation probe.
-   - Render each **macro tile** (default 2048 or 4096 px, whichever is safe) to completion by using `camera.setViewOffset(...)` and updating the tracer camera, read it back, and stitch it into the final canvas exactly like the existing tiler.
-   - If the library does not honour view offsets, fall back to rendering at the largest safe size and tell the user the output was capped, with a clear message. Do not silently upscale.
-   - Path tracing has no screen-space effects, so there are no AO seams, but verify the macro-tile borders anyway (A6).
-7. **Tone mapping and color:** apply the same tone mapping and exposure as High mode in a final output step so the two modes look alike. Check `README_FIXES.md` §3.8 for the render-target tone mapping caveat.
-8. **Background and alpha:** support `solid` mode. If the library cannot produce a clean shadow catcher for `transparent` mode, use a large matte ground plane whose color equals the solid background color, and disable `transparent` for Ultra with a note in the UI. Do not ship a broken transparent mode.
-9. Show an estimated time after the first few samples (based on measured sample rate) before the user commits to a long Final render.
-10. Do not add an external denoiser. If the library ships a simple denoise pass, expose it as a toggle; otherwise rely on sample count.
+Material-level controls:
+- **Tiling** (repeat X/Y), **offset**, **rotation**, **wrap** (repeat / mirror / clamp). Apply to every texture of the material (each texture has its own transform in current three.js).
+- Strengths: normal scale, AO intensity, emissive intensity, bump scale.
+- **Flip normal Y** (DirectX normal maps): implement with `material.normalScale.y = -Math.abs(...)`.
+- **Alpha mode:** `Opaque`, `Cutout` (`alphaTest`, default cutoff 0.5, the default for opacity maps since it avoids sorting artifacts), `Blend` (`transparent`). The alpha map reads the **green channel**.
 
-### 4.5 Framing: stop wasting pixels
+**Interaction rules with earlier features (important):**
+1. **Global Roughness/Metalness sliders ("Surface & Sheen") and the finish presets only affect materials that have no roughness/metalness map.** three.js multiplies the scalar by the map, so a global roughness 0.35 or metalness 0.05 would darken or destroy map data. When a roughness or metalness map is present, set the scalar to `1.0`, show a "map-controlled" badge, and expose a per-material **multiplier** instead.
+2. **Albedo clamp (white clamp) is skipped when a base color map exists.** With a map, keep `material.color` at white so the map shows unmodified.
+3. Dark-glossy rule: skip it for materials that have a roughness map.
+4. If an AO map is assigned, keep the GTAO pass but show a note "baked AO map active" and offer the existing AO intensity slider to avoid double darkening.
+5. The material **overrides** from the quality pass are keyed by material name and must survive re-parsing (§4.3).
+6. **Undo/redo:** every assignment, clear, invert and slider change is a command on the existing stack.
 
-- Add a **Frame to subject** button and a **Fit margin** setting (default 6% of the frame). It sets the camera distance so the model's projected bounding box fills the frame minus margins for the current aspect ratio.
-- Add an **Auto aspect** option: pick the aspect ratio closest to the subject's projected bounding box (for example 3:1 or 16:9 for wide parts).
-- Keep the safe-frame overlay in sync. The final render must match the safe frame exactly.
+### 4.7 Render pipeline integration
 
-### 4.6 UI additions (Quality section)
+- **Viewport:** textures may be downscaled (default cap 2048 px per side, setting 1024 / 2048 / 4096 / Original) to save GPU memory and decode time.
+- **Final render (all modes):** use **full-resolution** textures. Before an offline render, swap in the originals, then restore the viewport versions in a `finally` block (also on cancel). A render at 8K with a downscaled 2K texture would look blurry, so test T10 checks this.
+- **Ultra (path tracer) mode:** the library packs textures into arrays at a fixed texture size. Set it from the largest assigned map (capped at 2048 or 4096), show a memory estimate, and warn when the cap reduces detail. Verify that normal, roughness, metalness, emissive and alpha maps are honoured by the installed library version.
+- Shadows from `Cutout` materials must respect the alpha map.
+- Add a **memory estimate** in the texture report: approximate GPU size per texture (width x height x 4 bytes x 1.33 for mipmaps) and the total. Warn above 1.5 GB.
+- Decode off the main thread where practical, and show progress in the loading overlay: *Reading files -> Resolving references -> Decoding textures 3/12 -> Uploading to GPU*.
 
-- Quality mode: Fast / High / Ultra (default High).
-- High: AO on/off, AO radius, AO intensity, shadow softness, shadow opacity, samples (16/64/256).
-- Ultra: samples preset, bounces, glossy filter, estimated time.
-- Materials: preset, Finish slider, per-material overrides.
-- Environment: source selector, softbox editor, HDRI picker.
-- Framing: Frame to subject, margin, Auto aspect.
-- Show a small caption of what each mode costs (for example "Ultra: slow, physically accurate").
-
-## 5. Settings changes (`types/settings.ts`)
+## 5. Settings / types
 
 ```ts
-quality: {
-  mode: 'fast' | 'high' | 'ultra';        // default 'high'
-  pixelQuality: 1 | 4 | 16 | 64 | 256;    // raster samples
-  atlasQuality: 'low' | 'medium' | 'high' | 'ultra';
-  resolution: '1k' | '2k' | '4k' | '8k' | 'custom';
-};
-ao:       { enabled: boolean; radiusPct: number; intensity: number; overscanPx: number };  // true, 2, 1, 128
-shadow:   { opacity: number; softness: number; groundOffset: number; contact: boolean };  // 0.3, 4, 0, true
-materials:{ preset: 'original' | 'matte' | 'satin' | 'glossy'; finish: number;
-            darkGlossy: boolean; overrides: Record<string, MaterialOverride> };           // 'satin', 1, true
-studio:   { source: 'procedural' | 'room' | 'hdri'; softboxes: Softbox[] };                // 'procedural'
-pathTracer: { samples: 64 | 256 | 1024; bounces: number; glossyFilter: number;
-              macroTilePx: 'auto' | 2048 | 4096 };                                        // 256, 5, 0.5, 'auto'
-framing:  { fitToSubject: boolean; marginPct: number; autoAspect: boolean };              // false, 6, false
+type SlotName = 'baseColor'|'normal'|'roughness'|'metalness'|'ao'|'emissive'|'opacity'|'height';
+
+interface TextureRef { fileId: string; fileName: string; width: number; height: number; invert: boolean; uvSet: 0 | 1; }
+
+interface MaterialTextureState {
+  slots: Partial<Record<SlotName, TextureRef>>;
+  packedORM?: TextureRef;                    // when set, drives ao/roughness/metalness
+  repeat: [number, number]; offset: [number, number]; rotation: number;
+  wrap: 'repeat' | 'mirror' | 'clamp';
+  normalScale: number; flipNormalY: boolean;
+  aoIntensity: number; emissiveIntensity: number; bumpScale: number;
+  roughnessMultiplier: number; metalnessMultiplier: number;   // used when a map is present
+  alphaMode: 'opaque' | 'cutout' | 'blend'; alphaCutoff: number;
+}
+
+textures: { viewportMaxSize: 1024 | 2048 | 4096 | 'original'; byMaterial: Record<string, MaterialTextureState> };
+```
+
+Suggested new files:
+
+```
+src/textures/
+├── TextureLibrary.ts       # registry, color-space variants, ref counting, disposal
+├── TextureResolver.ts      # file registry, URL modifier, missing report
+├── TextureNaming.ts        # filename -> slot classifier
+├── TextureSlots.ts         # apply/clear a slot on a material, packed ORM, alpha modes
+└── TextureProcessing.ts    # invert, downscale, channel utilities (canvas / OffscreenCanvas)
+src/ui/
+├── TextureSlotUI.ts
+└── TextureReport.ts
 ```
 
 ## 6. Acceptance tests
 
-Use the same FBX as `render_8k_*.png`. Render at 4K (and 8K where the GPU allows).
-
-- [ ] **A1 AO visible:** choose patches at the base of a clip hook and an open flat area nearby. With AO on, the recess patch is at least 12% darker than with AO off, and the open patch changes by less than 2%.
-- [ ] **A2 Reflections:** in the glossy-dark preset, a black part region has a luminance standard deviation of at least 6 levels (a visible highlight gradient). With the Matte preset it is visibly lower. Report the numbers.
-- [ ] **A3 Shadow:** the shadow penumbra is at least 1.5% of the model width and the darkest shadow pixel is not pure black (at most 75% darkening on a light background).
-- [ ] **A4 Finish:** switching Matte, Satin and Glossy changes highlights without changing the base color or clipping the exposure (A1 and A2 from `README_FIXES.md` §6 still pass).
-- [ ] **A5 Environment:** moving a softbox moves the reflections on the glossy parts accordingly. The background stays solid.
-- [ ] **A6 Seams:** 8K output rendered with two different tile sizes differs by less than 1 level on average, with no visible seams in High and Ultra.
-- [ ] **A7 Convergence (Ultra):** two independent 256-sample renders differ by an RMS of at most 3 levels in a flat region. Draft is visibly noisier than Final, Final is clean.
-- [ ] **A8 Mode consistency:** the model-region median luminance of High and Ultra renders is within 10%, so switching mode changes realism, not exposure.
-- [ ] **A9 Framing:** Frame to subject places the subject's bounding box within the margin on all sides. A wide part rendered at the auto aspect uses at least 60% of the frame area.
-- [ ] **A10 Resource safety:** 8K Ultra either completes through macro tiles or stops with a clear "capped at X" or "not enough GPU memory" message. It never hangs the tab, and Cancel frees memory (no growth over 3 render/cancel cycles).
-- [ ] **A11 Side by side:** compare each mode with `expected.jpeg` and list remaining differences honestly in `DECISIONS.md`.
+- [ ] **T1 Auto import:** select `Circuit Board.fbx` together with every file from `Circuit Board_Tex` (and separately via **Import folder** and via drag-and-drop of the folder). The model appears textured, the report says 0 missing, and no console errors.
+- [ ] **T2 Missing then locate:** import the FBX alone. The model is white, the report lists the missing names. Use **Locate files...** with the folder. The textures appear, and the model transform and material overrides are unchanged.
+- [ ] **T3 Absolute path tolerance:** an FBX that references `C:\...\name.png` resolves by base name. Mixed-case names and spaces in names work.
+- [ ] **T4 Color spaces:** the debug inspector shows `SRGBColorSpace` for base color and emissive, and `NoColorSpace` for every other slot. A flat `#808080` base-color map under neutral lighting does not look washed out or too dark compared with a `#808080` solid color material.
+- [ ] **T5 Orientation:** the UV checker texture reads correctly (not mirrored, not upside down) on the model. Normal map test: bumps look convex under a light from above; toggling **Flip normal Y** inverts the relief.
+- [ ] **T6 Roughness/metalness maps:** with maps assigned, moving the global Roughness/Metalness sliders does not change that material; its multiplier does. Materials without maps still follow the global sliders.
+- [ ] **T7 Packed ORM:** assigning one ORM file fills AO, roughness and metalness, and the result differs per channel in the map-only debug views.
+- [ ] **T8 Tiling and wrap:** repeat 4 x 4 tiles all maps of the material consistently; mirror and clamp behave correctly.
+- [ ] **T9 Alpha:** an opacity map produces cutouts and their shadows match, with no sorting artifacts in `Cutout` mode.
+- [ ] **T10 Full-res final render:** with the viewport cap at 1024, a 4K or 8K render still shows full-resolution texture detail (compare a crop of fine texture detail between the viewport and the render). The viewport textures are restored afterwards, including after Cancel.
+- [ ] **T11 Auto-classification:** a drop of `Panel_BaseColor.png, Panel_Normal.png, Panel_ORM.png, Panel_Emissive.png` assigns correctly after the preview. An ambiguous name shows the chooser, never a silent guess.
+- [ ] **T12 Ultra mode:** if the path tracer is present, the same maps render, and memory warnings are shown for large sets.
+- [ ] **T13 Resource safety:** replacing the model or clearing textures 5 times shows no growth in `renderer.info.memory.textures`, and all blob URLs are revoked.
+- [ ] **T14 Undo/redo:** assigning, clearing, inverting and changing a slider can be undone and redone.
+- [ ] **T15 Errors:** an unsupported format, a corrupt image and a texture larger than `maxTextureSize` each show a clear message and never abort the import.
+- [ ] **T16 No regressions:** import without textures, gizmo, camera bookmarks, loading overlay, High/Ultra render and 8K tiling all still work.
 
 ## 7. Debug tools (extend `?debug=1`)
 
-- AO-only view (output the occlusion buffer) and a reflection-only view (environment contribution only).
-- Environment viewer: show the PMREM / equirect texture the model is actually using, plus softbox layout.
-- Path-tracer stats: samples/sec, macro tile size, memory estimate, BVH build time.
-- Render config dump per mode (tone mapping, exposure, AO params, jitter cone, samples) to catch High-versus-Ultra drift.
+- **UV checker toggle:** replace every base color map with a checker/UV-grid texture to verify UV layout, flip and tiling.
+- **Map-only views:** show only one channel at a time (base color, normal, roughness, metalness, AO, emissive, opacity) with lighting removed.
+- **Texture inspector table:** for each material, each slot, file name, size, color space, flipY, repeat, UV set, estimated memory.
+- **Resolver log:** every URL the FBX loader requested, and how it was resolved or why not.
+- Print `renderer.info.memory` before and after imports and renders.
 
-## 8. Non-goals
+## 8. Non-goals and risks (be honest in `DECISIONS.md`)
 
-- Caustics, subsurface scattering, volumetrics, motion blur, animation
-- Cloud or server-side rendering
-- External denoiser binaries or heavyweight dependencies beyond `three-gpu-pathtracer` and its peer libraries
-- A material editor with texture painting
+- The browser cannot read arbitrary paths on disk, so the user **must** select or drop the files. Do not try to work around that.
+- A folder of 4K PNG maps is heavy: decode time and GPU memory add up fast. The viewport cap and the memory estimate exist for this reason. Report real measurements for the sample model.
+- Naming-based classification can only be as good as the user's file names. The preview and chooser are the safety net.
+- Displacement/height maps only drive a bump effect here, not real geometry.
 
 ## 9. Order of work
 
-1. Add the debug views and reproduce Q1 to Q5. Note which pieces from `README_FIXES.md` are already active.
-2. Physical materials, presets and the Materials panel (§4.1). Visible improvement on black parts immediately.
-3. Procedural studio environment and softbox editor (§4.2).
-4. Soft shadows by light jitter and catcher tuning (§4.3, fixes Q3).
-5. GTAO with overscan padding (§4.3, fixes Q1). Run A1 and A6.
-6. Frame to subject and Auto aspect (§4.5, fixes Q4).
-7. Ultra mode (§4.4): integration, async BVH, macro tiles, progress, cancel, consistency.
-8. UI polish, time estimates, tests A1 to A11, update the project README.
+1. Reproduce §1. Add the resolver log and texture inspector first, and record the confirmed root cause.
+2. Multi-file input, folder input and drag-and-drop (§4.1) feeding the file registry.
+3. `TextureResolver` with the URL modifier, the FBX `parse` path, the missing report, and the re-parse flow (§4.2, §4.3). **Stop and verify T1, T2, T3 before continuing.**
+4. `TextureLibrary` with correct color spaces, anisotropy, flipY and disposal (§4.4). Verify T4, T5, T13.
+5. Slot application, tiling, strengths, flip normal Y, alpha modes, packed ORM (§4.6). Verify T6 to T9.
+6. Interaction rules with the Surface & Sheen sliders, albedo clamp, dark-glossy rule and AO (§4.6 rules 1 to 5).
+7. Naming classifier with preview and chooser (§4.5). Verify T11.
+8. Viewport cap and full-res final render swap (§4.7). Verify T10 and T12.
+9. Materials panel polish, **Pick from viewport**, undo/redo, error messages, memory estimate. Run T1 to T16 and update the project README.
 
-## 10. Honest expectations
+## 10. Definition of done
 
-- High mode will look clearly better than the current renders (AO, structured reflections, soft shadow) but it still **approximates** occlusion and cannot reflect the object in itself.
-- Ultra mode gives physically correct results but is slow, and 8K may be limited by GPU memory. A good laptop GPU should handle 4K Final in minutes; 8K will take much longer, and the app must say so before starting.
-- If Ultra proves too slow or unstable in the browser on the target hardware, report the measurements in `DECISIONS.md` instead of hiding it, and propose a desktop path (for example Filament or a native renderer) as a later phase.
-
-## 11. Definition of done
-
-- [ ] Fast, High and Ultra modes selectable, each completing a 4K render
-- [ ] A1 to A10 pass, A11 documented
-- [ ] No regression in import, tiling, helper hiding, camera bookmarks or the loading overlay
-- [ ] `npm run build` passes with no TypeScript errors and no console errors
-- [ ] `DECISIONS.md` lists library versions, assumptions and measured render times
+- [ ] The sample Circuit Board model displays its textures after a single import action (files, folder or drop)
+- [ ] Missing textures are reported clearly and fixable without losing work
+- [ ] All eight map slots plus packed ORM work per material, with correct color spaces and orientation
+- [ ] Global roughness/metalness sliders no longer corrupt textured materials
+- [ ] Final renders (including 8K) use full-resolution textures
+- [ ] T1 to T16 pass, `npm run build` has no TypeScript errors, no console errors at runtime
+- [ ] `DECISIONS.md` records the confirmed root cause, the assumptions, and measured memory/decode times for the sample model

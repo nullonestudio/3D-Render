@@ -8,6 +8,7 @@ export class GizmoManager {
   private _orbitControls: OrbitControls;
   private _target: THREE.Object3D | null = null;
   private _snapEnabled = false;
+  private _isDragging = false;
 
   // Saved state for undo
   private _prevPosition = new THREE.Vector3();
@@ -26,6 +27,7 @@ export class GizmoManager {
     scene.add(this.transformControls.getHelper());
 
     this.transformControls.addEventListener('dragging-changed', (e: any) => {
+      this._isDragging = !!e.value;
       this._orbitControls.enabled = !e.value;
     });
 
@@ -61,6 +63,10 @@ export class GizmoManager {
       };
       commandStack.execute(cmd);
     });
+  }
+
+  get isDragging(): boolean {
+    return this._isDragging;
   }
 
   attach(object: THREE.Object3D): void {

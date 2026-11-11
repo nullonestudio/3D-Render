@@ -3,6 +3,7 @@ import { TileStitcher } from './TileStitcher';
 import { exportPNG } from './Exporter';
 import { RenderSettings } from '../types/settings';
 import { appState } from '../app/state';
+import { syncAllMaterials } from '../textures/TextureSlots';
 
 export type RenderProgress = (tile: number, total: number, pct: number) => void;
 
@@ -60,6 +61,9 @@ export class OfflineRenderer {
       ));
       return;
     }
+
+    // Swap in full-resolution textures for the offline render
+    await syncAllMaterials(scene, 'original');
 
     // Save previous renderer state
     const origSize = new THREE.Vector2();
@@ -222,6 +226,11 @@ export class OfflineRenderer {
       renderer.shadowMap.type = origShadowType;
       renderer.setClearColor(origClearColor, origClearAlpha);
       scene.background = origBg;
+
+      // Restore viewport textures (downscaled as per setting)
+      try {
+        await syncAllMaterials(scene, appState.settings.textures.viewportMaxSize);
+      } catch { /* ignore */ }
     }
   }
 

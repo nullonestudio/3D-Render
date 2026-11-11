@@ -6,6 +6,62 @@ export type AspectRatio = '1:1' | '16:9' | '4:3' | '3:2' | 'custom';
 export type ToneMapping = 'ACES' | 'AgX' | 'Neutral' | 'None';
 export type CameraMode = 'perspective' | 'orthographic';
 
+export type SlotName =
+  | 'baseColor'
+  | 'normal'
+  | 'roughness'
+  | 'metalness'
+  | 'ao'
+  | 'emissive'
+  | 'opacity'
+  | 'height';
+
+export interface TextureRef {
+  fileId: string;
+  fileName: string;
+  width: number;
+  height: number;
+  invert: boolean;
+  uvSet: 0 | 1;
+}
+
+export interface MaterialTextureState {
+  slots: Partial<Record<SlotName, TextureRef>>;
+  packedORM?: TextureRef; // When set, drives ao, roughness, metalness
+  repeat: [number, number];
+  offset: [number, number];
+  rotation: number;
+  wrap: 'repeat' | 'mirror' | 'clamp';
+  normalScale: number;
+  flipNormalY: boolean;
+  aoIntensity: number;
+  emissiveIntensity: number;
+  bumpScale: number;
+  roughnessMultiplier: number;
+  metalnessMultiplier: number;
+  alphaMode: 'opaque' | 'cutout' | 'blend';
+  alphaCutoff: number;
+}
+
+export function createDefaultMaterialState(): MaterialTextureState {
+  return {
+    slots: {},
+    repeat: [1, 1],
+    offset: [0, 0],
+    rotation: 0,
+    wrap: 'repeat',
+    normalScale: 1.0,
+    flipNormalY: false,
+    aoIntensity: 1.0,
+    emissiveIntensity: 1.0,
+    bumpScale: 0.05,
+    roughnessMultiplier: 1.0,
+    metalnessMultiplier: 1.0,
+    alphaMode: 'opaque',
+    alphaCutoff: 0.5,
+  };
+}
+
 export interface RenderSettings {
   light: {
     type: LightType;
@@ -25,6 +81,10 @@ export interface RenderSettings {
   material: {
     roughness: number;
     metalness: number;
+  };
+  textures: {
+    viewportMaxSize: 1024 | 2048 | 4096 | 'original';
+    byMaterial: Record<string, MaterialTextureState>;
   };
   quality: {
     atlasQuality: AtlasQuality;
@@ -66,6 +126,10 @@ export const DEFAULT_SETTINGS: RenderSettings = {
   material: {
     roughness: 0.35,
     metalness: 0.05,
+  },
+  textures: {
+    viewportMaxSize: 2048,
+    byMaterial: {},
   },
   quality: {
     atlasQuality: 'high',

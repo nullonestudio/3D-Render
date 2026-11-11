@@ -1,58 +1,243 @@
 import * as THREE from 'three';
 import { FBXLoader } from 'three/examples/jsm/loaders/FBXLoader.js';
 import { appState } from '../app/state';
+import { textureResolver, TextureReportData } from '../textures/TextureResolver';
+import { syncAllMaterials } from '../textures/TextureSlots';
+import { createDefaultMaterialState } from '../types/settings';
+import { classifyTextureFileName } from '../textures/TextureNaming';
+import { showToast } from '../ui/toast';
 
 export type ImportProgress = (stage: string, pct: number) => void;
 
-export async function importFBX(
-  file: File,
-  onProgress?: ImportProgress
-): Promise<THREE.Group> {
-  onProgress?.('Reading file', 0.05);
+export type FileInputItem = File | { file: File; path: string };
+export type FileInput = FileInputItem | FileInputItem[] | FileList | Map<string, File>;
 
-  const url = URL.createObjectURL(file);
-  try {
-    const loader = new FBXLoader();
-
-    onProgress?.('Parsing FBX', 0.2);
-    const object = await new Promise<THREE.Group>((resolve, reject) => {
-      loader.load(
-        url,
-        resolve,
-        (evt) => {
-          if (evt.total > 0) {
-            const pct = 0.2 + (evt.loaded / evt.total) * 0.4;
-            onProgress?.('Loading textures', pct);
-          }
-        },
-        reject
-      );
-    });
-
-    onProgress?.('Building scene', 0.7);
-    fixModel(object);
-    onProgress?.('Done', 1.0);
-
-    return object;
-  } finally {
-    URL.revokeObjectURL(url);
-  }
+export interface ImportResult {
+  object: THREE.Group;
+  report: TextureReportData;
+  fbxFileName: string;
 }
 
-function fixModel(object: THREE.Group): void {
-  object.traverse((child) => {
+// In-memory cache of the active FBX ArrayBuffer for non-destructive re-parsing
+let _cachedFBXBuffer: ArrayBuffer | null = null;
+let _cachedFBXName: string | null = null;
+
+export function hasCachedFBX(): boolean {
+  return _cachedFBXBuffer !== null;
+}
+
+export function getCachedFBXName(): string | null {
+  return _cachedFBXName;
+}
+
+/**
+ * Normalizes varied input types (single file, array, Map, or FileList) into an array of { file, path }.
+ */
+function normalizeFileInputs(input: FileInput): { file: File; path: string }[] {
+  if (input instanceof Map) {
+    const list: { file: File; path: string }[] = [];
+    input.forEach((file, path) => list.push({ file, path }));
+    return list;
+  }
+
+  const rawList: FileInputItem[] = Array.isArray(input)
+    ? input
+    : Array.from(input as any);
+
+  return rawList.map(item => {
+    if ('file' in item && 'path' in item) {
+      return item;
+    }
+    const f = item as File;
+    const relPath = (f as any).webkitRelativePath || f.name;
+    return { file: f, path: relPath };
+  });
+}
+
+/**
+ * Imports an FBX file along with any accompanying texture files or folders.
+ */
+export async function importFBX(
+  input: FileInput,
+  onProgress?: ImportProgress
+): Promise<ImportResult> {
+  onProgress?.('Reading files...', 0.05);
+
+  const fileItems = normalizeFileInputs(input);
+  if (fileItems.length === 0) {
+    throw new Error('No files supplied for import.');
+  }
+
+  // Find FBX files
+  const fbxItems = fileItems.filter(item => item.file.name.toLowerCase().endsWith('.fbx'));
+  if (fbxItems.length === 0) {
+    throw new Error('No .fbx file found in the selected files or folder.');
+  }
+
+  if (fbxItems.length > 1) {
+    showToast(`Multiple FBX files detected: loading "${fbxItems[0].file.name}"`, 'info', 4000);
+  }
+
+  const fbxItem = fbxItems[0];
+  _cachedFBXName = fbxItem.file.name;
+
+  // Reset resolver and add all supplied files
+  textureResolver.clear();
+  textureResolver.addFiles(fileItems);
+
+  onProgress?.('Reading FBX binary...', 0.15);
+  const arrayBuffer = await fbxItem.file.arrayBuffer();
+  _cachedFBXBuffer = arrayBuffer;
+
+  return parseAndBuildScene(arrayBuffer, fbxItem.file.name, onProgress);
+}
+
+/**
+ * Re-parses the kept FBX ArrayBuffer with newly supplied textures without losing model state.
+ */
+export async function addTexturesAndReparse(
+  newFiles: FileInput,
+  onProgress?: ImportProgress
+): Promise<ImportResult> {
+  if (!_cachedFBXBuffer || !_cachedFBXName) {
+    throw new Error('No FBX model in memory to re-parse.');
+  }
+
+  const items = normalizeFileInputs(newFiles);
+  textureResolver.addFiles(items);
+
+  return parseAndBuildScene(_cachedFBXBuffer, _cachedFBXName, onProgress);
+}
+
+/**
+ * Internal parsing pipeline using LoadingManager and FBXLoader.parse().
+ */
+async function parseAndBuildScene(
+  buffer: ArrayBuffer,
+  fileName: string,
+  onProgress?: ImportProgress
+): Promise<ImportResult> {
+  onProgress?.('Parsing FBX model & textures...', 0.3);
+
+  // Set up LoadingManager with reference resolver
+  let loadWaitResolve: () => void;
+  const loadPromise = new Promise<void>(res => {
+    loadWaitResolve = res;
+  });
+
+  const loadingManager = textureResolver.createLoadingManager((url, loaded, total) => {
+    const pct = 0.3 + (loaded / Math.max(1, total)) * 0.4;
+    onProgress?.(`Loading textures (${loaded}/${total})...`, pct);
+  });
+
+  loadingManager.onLoad = () => {
+    loadWaitResolve();
+  };
+
+  const loader = new FBXLoader(loadingManager);
+
+  // Parse synchronously/asynchronously from in-memory ArrayBuffer
+  const object = loader.parse(buffer, '');
+
+  // Wait a small window for texture loading to finish
+  await Promise.race([
+    loadPromise,
+    new Promise(res => setTimeout(res, 1500)),
+  ]);
+
+  onProgress?.('Configuring materials & PBR properties...', 0.75);
+  fixAndRegisterMaterials(object);
+
+  // Sync all materials against current settings
+  await syncAllMaterials(object, appState.settings.textures.viewportMaxSize);
+
+  onProgress?.('Scene ready', 1.0);
+
+  const report = textureResolver.getReportData();
+  return {
+    object,
+    report,
+    fbxFileName: fileName,
+  };
+}
+
+/**
+ * Traverses the object, converts materials to MeshStandardMaterial,
+ * registers material names into appState, and performs auto-classification if needed.
+ */
+function fixAndRegisterMaterials(object: THREE.Group): void {
+  const currentStates = appState.settings.textures.byMaterial;
+  const knownMatNames: string[] = [];
+
+  // 1. Gather all materials and convert to MeshStandardMaterial
+  object.traverse(child => {
     if (!(child instanceof THREE.Mesh)) return;
 
     child.castShadow = true;
     child.receiveShadow = true;
 
     const materials = Array.isArray(child.material) ? child.material : [child.material];
-    const newMaterials: THREE.Material[] = materials.map(mat => convertMaterial(mat));
+    const newMaterials: THREE.Material[] = materials.map(mat => {
+      const converted = convertMaterial(mat);
+      if (converted.name && !knownMatNames.includes(converted.name)) {
+        knownMatNames.push(converted.name);
+      }
+      return converted;
+    });
 
     if (Array.isArray(child.material)) {
       child.material = newMaterials;
     } else {
       child.material = newMaterials[0];
+    }
+  });
+
+  // 2. For each material, ensure state exists in byMaterial
+  const registeredFiles = textureResolver.getAllRegisteredFiles();
+
+  appState.update(s => {
+    for (const matName of knownMatNames) {
+      if (!s.textures.byMaterial[matName]) {
+        // Create fresh material texture state
+        const state = createDefaultMaterialState();
+
+        // Check if untextured slots can be automatically matched from the file registry
+        for (const file of registeredFiles) {
+          const classification = classifyTextureFileName(file.name, knownMatNames);
+          if (
+            classification.slot &&
+            (classification.materialNameHint === matName || knownMatNames.length === 1)
+          ) {
+            const fileId = textureResolver.getIdForFile(file) || textureResolver.generateFileId(file);
+
+            if (classification.slot === 'packedORM') {
+              state.packedORM = {
+                fileId,
+                fileName: file.name,
+                width: 2048,
+                height: 2048,
+                invert: false,
+                uvSet: 0,
+              };
+            } else {
+              state.slots[classification.slot] = {
+                fileId,
+                fileName: file.name,
+                width: 2048,
+                height: 2048,
+                invert: false,
+                uvSet: 0,
+              };
+            }
+
+            if (classification.flipNormalY !== undefined) {
+              state.flipNormalY = classification.flipNormalY;
+            }
+          }
+        }
+
+        s.textures.byMaterial[matName] = state;
+      }
     }
   });
 }
@@ -74,17 +259,18 @@ function convertMaterial(mat: THREE.Material): THREE.Material {
     const lum = 0.299 * baseColor.r + 0.587 * baseColor.g + 0.114 * baseColor.b;
 
     if (lum < 0.25) {
-      // Dark / black components: give glossy/satin sheen so reflections of softboxes show
+      // Dark / black components: give glossy/satin sheen
       roughness = Math.min(0.22, globalMat.roughness);
       metalness = Math.max(0.08, globalMat.metalness);
     } else if (!matAny.map) {
-      // Light untextured parts: avoid 100% pure diffuse blowout; give crisp sheen
+      // Light untextured parts: avoid 100% pure diffuse blowout
       if (baseColor.r > 0.92 && baseColor.g > 0.92 && baseColor.b > 0.92) {
         baseColor.setRGB(0.8, 0.8, 0.8);
       }
       roughness = Math.min(0.32, globalMat.roughness);
     } else {
       matAny.map.colorSpace = THREE.SRGBColorSpace;
+      baseColor.setHex(0xffffff);
     }
 
     if (mat instanceof THREE.MeshPhongMaterial && mat.shininess > 10) {
@@ -96,7 +282,7 @@ function convertMaterial(mat: THREE.Material): THREE.Material {
     }
 
     const stdMat = new THREE.MeshStandardMaterial({
-      name: mat.name,
+      name: mat.name || 'Material',
       color: baseColor,
       emissive: matAny.emissive?.clone() ?? new THREE.Color(0, 0, 0),
       transparent: mat.transparent,
@@ -107,17 +293,27 @@ function convertMaterial(mat: THREE.Material): THREE.Material {
       metalness,
     });
 
-    if (matAny.map) stdMat.map = matAny.map;
-    if (matAny.normalMap) stdMat.normalMap = matAny.normalMap;
+    if (matAny.map) {
+      matAny.map.colorSpace = THREE.SRGBColorSpace;
+      stdMat.map = matAny.map;
+    }
+    if (matAny.normalMap) {
+      matAny.normalMap.colorSpace = THREE.NoColorSpace;
+      stdMat.normalMap = matAny.normalMap;
+    }
     if (matAny.emissiveMap) {
       matAny.emissiveMap.colorSpace = THREE.SRGBColorSpace;
       stdMat.emissiveMap = matAny.emissiveMap;
     }
     if (matAny.aoMap) {
+      matAny.aoMap.colorSpace = THREE.NoColorSpace;
       stdMat.aoMap = matAny.aoMap;
       stdMat.aoMapIntensity = 1.0;
     }
-    if (matAny.alphaMap) stdMat.alphaMap = matAny.alphaMap;
+    if (matAny.alphaMap) {
+      matAny.alphaMap.colorSpace = THREE.NoColorSpace;
+      stdMat.alphaMap = matAny.alphaMap;
+    }
     if (matAny.envMap) stdMat.envMap = matAny.envMap;
 
     mat.dispose();
@@ -127,6 +323,7 @@ function convertMaterial(mat: THREE.Material): THREE.Material {
   if (mat instanceof THREE.MeshStandardMaterial || mat instanceof THREE.MeshPhysicalMaterial) {
     if ((mat as any).map) {
       (mat as any).map.colorSpace = THREE.SRGBColorSpace;
+      (mat as THREE.MeshStandardMaterial).color.setHex(0xffffff);
     } else {
       const c = (mat as THREE.MeshStandardMaterial).color;
       if (c && c.r > 0.92 && c.g > 0.92 && c.b > 0.92) {

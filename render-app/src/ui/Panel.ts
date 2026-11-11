@@ -1,25 +1,89 @@
+import * as THREE from 'three';
 import { appState } from '../app/state';
 import { CameraManager } from '../core/CameraManager';
+import { TextureSlotUI } from './TextureSlotUI';
+import { syncAllMaterials } from '../textures/TextureSlots';
 
 function fovToMM(fov: number): number {
-  // 36mm sensor, full frame equivalent focal length
   return Math.round(18 / Math.tan((fov * Math.PI) / 360));
 }
 
 export class Panel {
   private _el: HTMLElement;
   private _cameraManager?: CameraManager;
+  private _textureSlotUI: TextureSlotUI;
+  private _sceneRoot: THREE.Object3D | null = null;
+  private _isPickingMode = false;
+  private _onPickModeToggle?: (active: boolean) => void;
 
   constructor() {
     this._el = document.createElement('div');
     this._el.id = 'properties-panel';
     this._el.innerHTML = this._buildHTML();
     document.body.appendChild(this._el);
+
+    const slotMount = this._el.querySelector('#texture-slots-mount') as HTMLElement;
+    this._textureSlotUI = new TextureSlotUI(slotMount);
+
     this._bindAll();
   }
 
   setCameraManager(mgr: CameraManager): void {
     this._cameraManager = mgr;
+  }
+
+  setSceneRoot(root: THREE.Object3D | null): void {
+    this._sceneRoot = root;
+    this._textureSlotUI.setSceneRoot(root);
+  }
+
+  onPickModeToggle(fn: (active: boolean) => void): void {
+    this._onPickModeToggle = fn;
+  }
+
+  isPickingMode(): boolean {
+    return this._isPickingMode;
+  }
+
+  setPickingMode(active: boolean): void {
+    this._isPickingMode = active;
+    const btn = this._el.querySelector('#btn-pick-mat');
+    if (btn) {
+      btn.classList.toggle('active', active);
+    }
+  }
+
+  updateMaterials(matNames: string[]): void {
+    const sel = this._el.querySelector('#p-mat-select') as HTMLSelectElement;
+    if (!sel) return;
+
+    if (matNames.length === 0) {
+      sel.innerHTML = `<option value="">(No materials)</option>`;
+      this._textureSlotUI.setSelectedMaterial(null);
+      return;
+    }
+
+    const currentVal = sel.value;
+    sel.innerHTML = matNames
+      .map(name => `<option value="${name}" ${name === currentVal ? 'selected' : ''}>${name}</option>`)
+      .join('');
+
+    const target = matNames.includes(currentVal) ? currentVal : matNames[0];
+    sel.value = target;
+    this._textureSlotUI.setSelectedMaterial(target);
+  }
+
+  selectMaterialByName(name: string): void {
+    const sel = this._el.querySelector('#p-mat-select') as HTMLSelectElement;
+    if (!sel) return;
+
+    for (let i = 0; i < sel.options.length; i++) {
+      if (sel.options[i].value === name) {
+        sel.selectedIndex = i;
+        this._textureSlotUI.setSelectedMaterial(name);
+        return;
+      }
+    }
   }
 
   private _buildHTML(): string {
@@ -50,8 +114,32 @@ export class Panel {
     <label class="checkbox-label" title="Toggles visible 360 skybox in viewport"><input type="checkbox" id="p-env-bg" ${s.environment.showBackground ? 'checked' : ''}> Show Skybox (Viewport)</label>
   </details>
 
-  <!-- Surface / Material Finish -->
-  <details open><summary>✨ Surface & Sheen</summary>
+  <!-- Materials & Textures (PBR Maps) -->
+  <details open id="sec-materials"><summary>🎨 Materials & Textures</summary>
+    <div style="display:flex;gap:4px;align-items:flex-end;">
+      <label style="flex:1;margin-bottom:0">Active Material
+        <select id="p-mat-select">
+          <option value="">(No materials)</option>
+        </select>
+      </label>
+      <button id="btn-pick-mat" class="btn-pick" title="Pick material by clicking mesh in viewport">🎯 Pick</button>
+    </div>
+
+    <label style="margin-top:6px">Viewport Texture Cap
+      <select id="p-tex-viewport-cap">
+        <option value="1024" ${s.textures.viewportMaxSize === 1024 ? 'selected' : ''}>1024 px</option>
+        <option value="2048" ${s.textures.viewportMaxSize === 2048 ? 'selected' : ''}>2048 px (Default)</option>
+        <option value="4096" ${s.textures.viewportMaxSize === 4096 ? 'selected' : ''}>4096 px</option>
+        <option value="original" ${s.textures.viewportMaxSize === 'original' ? 'selected' : ''}>Original (Full Res)</option>
+      </select>
+    </label>
+
+    <div id="texture-slots-mount"></div>
+  </details>
+
+  <!-- Surface / Material Finish for Untextured Surfaces -->
+  <details open><summary>✨ Surface & Sheen (Untextured)</summary>
+    <p class="section-hint">Only affects materials without roughness or metalness maps.</p>
     <label>Roughness<input type="range" id="p-mat-roughness" min="0.05" max="1.0" step="0.05" value="${s.material.roughness}"><span id="v-mat-roughness">${s.material.roughness.toFixed(2)}</span></label>
     <label>Metalness<input type="range" id="p-mat-metalness" min="0.0" max="1.0" step="0.05" value="${s.material.metalness}"><span id="v-mat-metalness">${s.material.metalness.toFixed(2)}</span></label>
   </details>
@@ -140,6 +228,31 @@ export class Panel {
   }
 
   private _bindAll(): void {
+    // Material selection change
+    this._el.querySelector('#p-mat-select')?.addEventListener('change', e => {
+      const val = (e.target as HTMLSelectElement).value;
+      this._textureSlotUI.setSelectedMaterial(val || null);
+    });
+
+    // Pick from viewport button toggle
+    this._el.querySelector('#btn-pick-mat')?.addEventListener('click', () => {
+      this.setPickingMode(!this._isPickingMode);
+      this._onPickModeToggle?.(this._isPickingMode);
+    });
+
+    // Viewport texture cap dropdown
+    this._el.querySelector('#p-tex-viewport-cap')?.addEventListener('change', async e => {
+      const val = (e.target as HTMLSelectElement).value;
+      const cap = val === 'original' ? 'original' : (parseInt(val, 10) as 1024 | 2048 | 4096);
+      appState.update(s => {
+        s.textures.viewportMaxSize = cap;
+      });
+      if (this._sceneRoot) {
+        await syncAllMaterials(this._sceneRoot, cap);
+      }
+    });
+
+    // Light
     this._bind('#p-light-type', 'change', (v) => appState.update(s => { s.light.type = v as any; }));
     this._bind('#p-light-color', 'input', (v) => appState.update(s => { s.light.color = v; }));
     this._bindRange('#p-light-intensity', '#v-light-intensity', (v) => {
@@ -184,13 +297,19 @@ export class Panel {
       appState.update(s => { s.environment.showBackground = (e.target as HTMLInputElement).checked; });
     });
 
-    // Material finish
+    // Material finish (only affects untextured materials)
     this._bindRange('#p-mat-roughness', '#v-mat-roughness', (v) => {
       appState.update(s => { s.material.roughness = v; });
+      if (this._sceneRoot) {
+        syncAllMaterials(this._sceneRoot, appState.settings.textures.viewportMaxSize);
+      }
       return v.toFixed(2);
     });
     this._bindRange('#p-mat-metalness', '#v-mat-metalness', (v) => {
       appState.update(s => { s.material.metalness = v; });
+      if (this._sceneRoot) {
+        syncAllMaterials(this._sceneRoot, appState.settings.textures.viewportMaxSize);
+      }
       return v.toFixed(2);
     });
 

@@ -525,3 +525,425 @@ details input[type="file"] {
   z-index: 5;
   opacity: 0.85;
 }
+
+/* ============================================================
+   Texture Report Banner
+   ============================================================ */
+.texture-report-banner {
+  position: absolute;
+  top: 50px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 100;
+  max-width: 90%;
+  transition: opacity 0.2s, transform 0.2s;
+  pointer-events: auto;
+}
+
+.texture-report-banner.hidden {
+  opacity: 0;
+  pointer-events: none;
+  transform: translateX(-50%) translateY(-10px);
+}
+
+.report-content {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 16px;
+  border-radius: 6px;
+  background: var(--bg-panel2);
+  border: 1px solid var(--border);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4);
+  font-size: 12px;
+}
+
+.report-content.status-ok {
+  border-left: 4px solid #3a8f3a;
+}
+
+.report-content.status-warn {
+  border-left: 4px solid #e5a00d;
+}
+
+.report-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.report-title {
+  font-weight: 600;
+  color: #fff;
+}
+
+.report-sep {
+  color: var(--text-dim);
+}
+
+.report-mem.mem-warn {
+  color: #ffaa33;
+  font-weight: bold;
+}
+
+.missing-list-tag {
+  background: rgba(229, 160, 13, 0.2);
+  color: #f7be58;
+  padding: 2px 6px;
+  border-radius: 3px;
+  font-size: 11px;
+}
+
+.unsupported-tag {
+  background: rgba(224, 82, 82, 0.2);
+  color: #f58484;
+  padding: 2px 6px;
+  border-radius: 3px;
+  font-size: 11px;
+}
+
+.report-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.btn-locate {
+  background: #2e7dd1;
+  border: 1px solid #4a9eff;
+  border-radius: 4px;
+  color: #fff;
+  padding: 4px 10px;
+  cursor: pointer;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.btn-locate:hover {
+  background: #4a9eff;
+}
+
+.btn-ignore {
+  background: transparent;
+  border: none;
+  color: var(--text-dim);
+  cursor: pointer;
+  font-size: 14px;
+  padding: 2px 6px;
+}
+
+.btn-ignore:hover {
+  color: #fff;
+}
+
+/* ============================================================
+   Texture Slot UI & Material Controls
+   ============================================================ */
+.btn-pick {
+  padding: 4px 8px;
+  background: var(--bg-active);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--text);
+  cursor: pointer;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.btn-pick:hover {
+  background: var(--bg-hover);
+}
+
+.btn-pick.active {
+  background: #e05252;
+  border-color: #ff7777;
+  color: #fff;
+  animation: pulse 1.5s infinite;
+}
+
+@keyframes pulse {
+  0% { box-shadow: 0 0 0 0 rgba(224, 82, 82, 0.7); }
+  70% { box-shadow: 0 0 0 6px rgba(224, 82, 82, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(224, 82, 82, 0); }
+}
+
+.badge {
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 3px;
+  font-weight: 600;
+  display: inline-block;
+  margin-right: 4px;
+}
+
+.map-badge {
+  background: #2a4a7f;
+  color: #72b5ff;
+}
+
+.section-hint {
+  font-size: 11px;
+  color: var(--text-dim);
+  margin-bottom: 6px;
+}
+
+.texture-slots-view {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.orm-toggle-row {
+  padding: 6px 8px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+}
+
+.slots-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.slot-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  transition: border-color 0.15s, background 0.15s;
+}
+
+.slot-row.drag-hover {
+  border-color: var(--accent);
+  background: rgba(74, 158, 255, 0.1);
+}
+
+.slot-row.has-texture {
+  border-left: 3px solid var(--accent);
+}
+
+.slot-thumbnail {
+  width: 28px;
+  height: 28px;
+  background: #111;
+  border: 1px solid #333;
+  border-radius: 3px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 14px;
+  flex-shrink: 0;
+}
+
+.slot-info {
+  flex: 1;
+  min-width: 0;
+}
+
+.slot-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: #ddd;
+}
+
+.slot-filename {
+  font-size: 10px;
+  color: var(--text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.slot-dim {
+  font-size: 9px;
+  color: #666;
+}
+
+.slot-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.slot-actions button {
+  padding: 2px 6px;
+  font-size: 10px;
+  background: var(--bg-active);
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.slot-actions button:hover {
+  background: var(--bg-hover);
+}
+
+.btn-slot-clear {
+  color: var(--danger) !important;
+}
+
+.btn-slot-gear.active {
+  background: var(--accent-dark) !important;
+  color: #fff !important;
+}
+
+.slot-gear-panel {
+  padding: 6px 8px;
+  background: #181818;
+  border: 1px solid var(--border);
+  border-top: none;
+  border-radius: 0 0 4px 4px;
+  margin-top: -6px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 11px;
+}
+
+.mat-level-settings {
+  padding: 8px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.settings-title {
+  font-weight: 600;
+  color: #aaa;
+  font-size: 11px;
+  border-bottom: 1px solid #333;
+  padding-bottom: 4px;
+}
+
+.field-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+.tex-empty-hint {
+  padding: 12px;
+  text-align: center;
+  color: var(--text-dim);
+  font-style: italic;
+}
+
+/* ============================================================
+   Texture Assignment Preview Modal
+   ============================================================ */
+.tex-preview-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.75);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 1500;
+  backdrop-filter: blur(4px);
+}
+
+.tex-preview-modal {
+  background: var(--bg-panel2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 20px 24px;
+  max-width: 500px;
+  width: 90%;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  box-shadow: 0 8px 32px rgba(0,0,0,0.6);
+}
+
+.tex-preview-modal h3 {
+  font-size: 14px;
+  color: #fff;
+}
+
+.tex-preview-modal p {
+  font-size: 11px;
+  color: var(--text-dim);
+}
+
+.assignment-rows {
+  max-height: 260px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.assign-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  font-size: 11px;
+}
+
+.assign-row .file-name {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.assign-row .arrow {
+  color: var(--text-dim);
+}
+
+.assign-row select {
+  background: var(--bg-dark);
+  color: #fff;
+  border: 1px solid var(--border);
+  padding: 2px 6px;
+  border-radius: 3px;
+  font-size: 11px;
+}
+
+.modal-buttons {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.btn-cancel {
+  padding: 6px 14px;
+  background: var(--bg-active);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--text);
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.btn-primary {
+  padding: 6px 16px;
+  background: var(--accent-dark);
+  border: 1px solid var(--accent);
+  border-radius: 4px;
+  color: #fff;
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.btn-primary:hover {
+  background: var(--accent);
+}
