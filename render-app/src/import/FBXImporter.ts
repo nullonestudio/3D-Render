@@ -2,7 +2,8 @@ import * as THREE from 'three';
 import { FBXLoader } from 'three/examples/jsm/loaders/FBXLoader.js';
 import { appState } from '../app/state';
 import { textureResolver, TextureReportData } from '../textures/TextureResolver';
-import { syncAllMaterials } from '../textures/TextureSlots';
+import { syncAllMaterials, captureNativeMaps } from '../textures/TextureSlots';
+import { textureLibrary } from '../textures/TextureLibrary';
 import { createDefaultMaterialState } from '../types/settings';
 import { classifyTextureFileName } from '../textures/TextureNaming';
 import { showToast } from '../ui/toast';
@@ -79,15 +80,19 @@ export async function importFBX(
   }
 
   const fbxItem = fbxItems[0];
-  _cachedFBXName = fbxItem.file.name;
-
-  // Reset resolver and add all supplied files
-  textureResolver.clear();
-  textureResolver.addFiles(fileItems);
 
   onProgress?.('Reading FBX binary...', 0.15);
   const arrayBuffer = await fbxItem.file.arrayBuffer();
   _cachedFBXBuffer = arrayBuffer;
+  _cachedFBXName = fbxItem.file.name;
+
+  // Fresh import: drop everything belonging to the previous model. Old per-material
+  // states referenced file IDs from the old resolver, so a new model whose material
+  // shared a name (e.g. "Material") silently got broken slots.
+  textureResolver.clear();
+  textureLibrary.disposeAll();
+  appState.update(s => { s.textures.byMaterial = {}; });
+  textureResolver.addFiles(fileItems);
 
   return parseAndBuildScene(arrayBuffer, fbxItem.file.name, onProgress);
 }
@@ -130,20 +135,27 @@ async function parseAndBuildScene(
     onProgress?.(`Loading textures (${loaded}/${total})...`, pct);
   });
 
+  let texturesRequested = false;
+  loadingManager.onStart = () => {
+    texturesRequested = true;
+  };
   loadingManager.onLoad = () => {
     loadWaitResolve();
   };
 
   const loader = new FBXLoader(loadingManager);
 
-  // Parse synchronously/asynchronously from in-memory ArrayBuffer
+  // FBXLoader.parse() queues texture loads synchronously, so after this line we know
+  // whether anything is pending. Previously every import waited a fixed 1.5 s even with
+  // no textures, and large textures that took longer than 1.5 s were never awaited.
   const object = loader.parse(buffer, '');
 
-  // Wait a small window for texture loading to finish
-  await Promise.race([
-    loadPromise,
-    new Promise(res => setTimeout(res, 1500)),
-  ]);
+  if (texturesRequested) {
+    await Promise.race([
+      loadPromise,
+      new Promise(res => setTimeout(res, 20000)), // safety net; errors also count as "loaded"
+    ]);
+  }
 
   onProgress?.('Configuring materials & PBR properties...', 0.75);
   fixAndRegisterMaterials(object);
@@ -197,47 +209,35 @@ function fixAndRegisterMaterials(object: THREE.Group): void {
 
   appState.update(s => {
     for (const matName of knownMatNames) {
-      if (!s.textures.byMaterial[matName]) {
-        // Create fresh material texture state
-        const state = createDefaultMaterialState();
+      // Existing states (re-parse after "Add Textures") are kept, but newly added files may
+      // still fill slots that are empty. Before, added files were never auto-assigned.
+      const state = s.textures.byMaterial[matName] ?? createDefaultMaterialState();
 
-        // Check if untextured slots can be automatically matched from the file registry
-        for (const file of registeredFiles) {
-          const classification = classifyTextureFileName(file.name, knownMatNames);
-          if (
-            classification.slot &&
-            (classification.materialNameHint === matName || knownMatNames.length === 1)
-          ) {
-            const fileId = textureResolver.getIdForFile(file) || textureResolver.generateFileId(file);
-
-            if (classification.slot === 'packedORM') {
-              state.packedORM = {
-                fileId,
-                fileName: file.name,
-                width: 2048,
-                height: 2048,
-                invert: false,
-                uvSet: 0,
-              };
-            } else {
-              state.slots[classification.slot] = {
-                fileId,
-                fileName: file.name,
-                width: 2048,
-                height: 2048,
-                invert: false,
-                uvSet: 0,
-              };
-            }
-
-            if (classification.flipNormalY !== undefined) {
-              state.flipNormalY = classification.flipNormalY;
-            }
-          }
+      for (const file of registeredFiles) {
+        const classification = classifyTextureFileName(file.name, knownMatNames);
+        if (
+          !classification.slot ||
+          !(classification.materialNameHint === matName || knownMatNames.length === 1)
+        ) {
+          continue;
         }
 
-        s.textures.byMaterial[matName] = state;
+        const fileId = textureResolver.getIdForFile(file) || textureResolver.generateFileId(file);
+        const ref = { fileId, fileName: file.name, width: 2048, height: 2048, invert: false, uvSet: 0 as const };
+
+        if (classification.slot === 'packedORM') {
+          const hasIndividual = state.slots.ao || state.slots.roughness || state.slots.metalness;
+          if (!state.packedORM && !hasIndividual) state.packedORM = ref;
+        } else if (!state.slots[classification.slot]) {
+          if (state.packedORM && ['ao', 'roughness', 'metalness'].includes(classification.slot)) continue;
+          state.slots[classification.slot] = ref;
+          if (classification.slot === 'normal' && classification.flipNormalY !== undefined) {
+            state.flipNormalY = classification.flipNormalY;
+          }
+        }
       }
+
+      s.textures.byMaterial[matName] = state;
     }
   });
 }
@@ -314,24 +314,33 @@ function convertMaterial(mat: THREE.Material): THREE.Material {
       matAny.alphaMap.colorSpace = THREE.NoColorSpace;
       stdMat.alphaMap = matAny.alphaMap;
     }
+    if (matAny.bumpMap) {
+      // FBX bump maps were previously dropped during Phong -> Standard conversion
+      matAny.bumpMap.colorSpace = THREE.NoColorSpace;
+      stdMat.bumpMap = matAny.bumpMap;
+      stdMat.bumpScale = matAny.bumpScale ?? 1;
+    }
     if (matAny.envMap) stdMat.envMap = matAny.envMap;
 
+    captureNativeMaps(stdMat);
     mat.dispose();
     return stdMat;
   }
 
   if (mat instanceof THREE.MeshStandardMaterial || mat instanceof THREE.MeshPhysicalMaterial) {
-    if ((mat as any).map) {
-      (mat as any).map.colorSpace = THREE.SRGBColorSpace;
-      (mat as THREE.MeshStandardMaterial).color.setHex(0xffffff);
+    if (mat.map) {
+      mat.map.colorSpace = THREE.SRGBColorSpace;
+      mat.color.setHex(0xffffff);
     } else {
-      const c = (mat as THREE.MeshStandardMaterial).color;
+      const c = mat.color;
       if (c && c.r > 0.92 && c.g > 0.92 && c.b > 0.92) {
         c.setRGB(0.8, 0.8, 0.8);
       }
-      mat.roughness = globalMat.roughness;
-      mat.metalness = globalMat.metalness;
     }
+    // Map-controlled channels keep their scalar at 1.0 instead of being overridden by the global slider
+    if (!mat.roughnessMap) mat.roughness = globalMat.roughness;
+    if (!mat.metalnessMap) mat.metalness = globalMat.metalness;
+    captureNativeMaps(mat);
     return mat;
   }
 

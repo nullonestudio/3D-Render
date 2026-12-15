@@ -114,3 +114,4 @@ export function getUVCheckerTexture(): THREE.CanvasTexture {
   _cachedChecker = texture;
   return texture;
 }
+

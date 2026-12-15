@@ -12,7 +12,8 @@ export function centerAndNormalize(object: THREE.Object3D): THREE.Box3 {
   box.getSize(size);
 
   const maxDim = Math.max(size.x, size.y, size.z);
-  const scale = 2.0 / maxDim;
+  // Empty or degenerate models (no meshes, single point) used to produce Infinity/NaN scale
+  const scale = Number.isFinite(maxDim) && maxDim > 1e-9 ? 2.0 / maxDim : 1.0;
   object.scale.multiplyScalar(scale);
   object.updateMatrixWorld(true);
 

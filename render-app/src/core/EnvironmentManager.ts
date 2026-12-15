@@ -12,6 +12,7 @@ export class EnvironmentManager {
   private _envTexture: THREE.Texture | null = null;   // PMREM filtered (lighting / reflections)
   private _sharpTexture: THREE.Texture | null = null; // Unfiltered sharp equirectangular (skybox)
   private _currentHdri = '';
+  private _loadToken = 0;
 
   constructor(scene: THREE.Scene, renderer: THREE.WebGLRenderer) {
     this._scene = scene;
@@ -24,7 +25,10 @@ export class EnvironmentManager {
 
   async loadHDRI(url: string, fileName = ''): Promise<void> {
     if (url === this._currentHdri) return;
+    const previousUrl = this._currentHdri;
     this._currentHdri = url;
+    // If the user picks a second HDRI before the first finishes, only the latest one wins
+    const token = ++this._loadToken;
 
     const lowerName = (fileName || url).toLowerCase();
     const isExr = lowerName.endsWith('.exr') || lowerName.includes('.exr');
@@ -62,7 +66,13 @@ export class EnvironmentManager {
       }
     }
 
+    if (token !== this._loadToken) {
+      texture?.dispose();
+      return;
+    }
+
     if (!texture) {
+      this._currentHdri = ''; // allow retrying the same file
       console.error('Failed to parse HDRI/EXR file:', loadErr);
       showToast(`Failed to load ${fileName || 'HDRI'}: ${(loadErr as Error)?.message || 'Format unsupported'}`, 'error');
       this._useFallbackEnv();
@@ -84,12 +94,33 @@ export class EnvironmentManager {
 
       this._applySettings(appState.settings.environment);
 
+      // Free the blob URL of a user-picked HDRI we no longer use
+      if (previousUrl.startsWith('blob:')) URL.revokeObjectURL(previousUrl);
+
       if (fileName) {
         showToast(`Loaded environment: ${fileName}`, 'success');
       }
     } catch (e) {
       console.error('PMREM generation error:', e);
       showToast(`Error processing environment map: ${(e as Error).message}`, 'error');
+      this._useFallbackEnv();
+    }
+  }
+
+  /**
+   * After a WebGL context restore the prefiltered (PMREM) environment is gone: it only
+   * existed in GPU render targets. The source HDRI is a DataTexture whose pixels are still
+   * in memory, so we can regenerate it without reloading the file.
+   */
+  rebuildAfterContextRestore(): void {
+    this._pmremGenerator = new THREE.PMREMGenerator(this._renderer);
+    this._pmremGenerator.compileEquirectangularShader();
+    if (this._sharpTexture) {
+      this._sharpTexture.needsUpdate = true;
+      this._envTexture = this._pmremGenerator.fromEquirectangular(this._sharpTexture).texture;
+      this._applySettings(appState.settings.environment);
+    } else {
+      this._envTexture = null;
       this._useFallbackEnv();
     }
   }

@@ -313,3 +313,4 @@ export class TextureResolver {
 }
 
 export const textureResolver = TextureResolver.getInstance();
+

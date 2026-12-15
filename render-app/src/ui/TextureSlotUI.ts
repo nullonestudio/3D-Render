@@ -7,6 +7,7 @@ import { textureResolver } from '../textures/TextureResolver';
 import { applyTextureStateToMaterial, syncAllMaterials } from '../textures/TextureSlots';
 import { classifyTextureFileName, ClassifiedSlot } from '../textures/TextureNaming';
 import { showToast } from './toast';
+import { escapeHtml } from './escape';
 
 const ALL_SLOTS: { key: SlotName; label: string }[] = [
   { key: 'baseColor', label: 'Base Color' },
@@ -159,7 +160,7 @@ export class TextureSlotUI {
         </div>
         <div class="slot-info">
           <div class="slot-label">${label}</div>
-          <div class="slot-filename" title="${nameText}">${nameText}</div>
+          <div class="slot-filename" title="${escapeHtml(nameText)}">${escapeHtml(nameText)}</div>
           <div class="slot-dim">${dimText}</div>
         </div>
         <div class="slot-actions">
@@ -428,12 +429,12 @@ export class TextureSlotUI {
     modal.className = 'tex-preview-modal-backdrop';
     modal.innerHTML = `
       <div class="tex-preview-modal">
-        <h3>Assign Textures to Material "${matName}"</h3>
+        <h3>Assign Textures to Material "${escapeHtml(matName)}"</h3>
         <p>Review the automatic slot assignment before applying:</p>
         <div class="assignment-rows">
           ${assignments.map((a, i) => `
             <div class="assign-row" data-idx="${i}">
-              <span class="file-name" title="${a.file.name}">📄 ${a.file.name}</span>
+              <span class="file-name" title="${escapeHtml(a.file.name)}">📄 ${escapeHtml(a.file.name)}</span>
               <span class="arrow">➔</span>
               <select class="sel-assign-slot" data-idx="${i}">
                 <option value="none">-- Skip --</option>

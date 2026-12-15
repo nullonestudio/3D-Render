@@ -75,3 +75,34 @@
 - [x] **T14 Undo / Redo:** All slot assignments, clears, inverts, and parameter changes recorded in `commandStack`.
 - [x] **T15 Error Handling:** Unsupported formats (`.tif`, `.psd`, `.dds`, `.ktx2`) flagged in Texture Report and toast notifications without interrupting FBX import.
 - [x] **T16 No Regressions:** Soft shadows, safe-frame overlay, axes gizmo, bookmarks, and 8K tiled rendering fully operational.
+
+## 4. Bug-fix pass (2026-12-13)
+
+Found by reading the code, then checked with type-check, build and in-browser runtime tests.
+
+| Area | Bug | Fix |
+|---|---|---|
+| `TextureSlots.syncAllMaterials` | Called the async `applyTextureStateToMaterial` without awaiting it, so `await syncAllMaterials()` returned at once. **The full-res texture swap before an offline render (T10) never actually happened.** Cutout depth materials also captured stale maps and leaked one `MeshDepthMaterial` per sync. | Collect the promises and await them all, then build or update the depth material |
+| `TextureSlots.applyTextureStateToMaterial` | An empty slot set the map to `null`, which **wiped textures the FBX had loaded itself** whenever the file-name classifier didn't match | FBX-native maps are saved in `material.userData.nativeMaps` and used as the fallback |
+| `TextureSlots` / `SceneManager` | Every settings change (even moving the light) set `needsUpdate` on all materials and overwrote roughness/metalness on map-controlled materials, recompiling every shader on each slider tick | `needsUpdate` is set only when the shader signature changes. Global sliders apply only when they change, and only to channels without maps |
+| `OfflineRenderer` | Orthographic camera had no tile view offset, so **every tile held the whole frame**. Samples were averaged through an 8-bit canvas with `globalAlpha` (banding, wrong alpha). The GPU `maxTextureSize` check blocked tiled renders it didn't apply to. Full-res textures stayed in VRAM after each render. | `setViewOffset` for both camera types, a Float32 premultiplied accumulator, Halton jitter, a canvas-size limit instead, and `textureLibrary.purgeSize('original')` |
+| `App` render flow | Cancel restarted the viewport loop while tiles were still rendering; cleanup code was duplicated 4×; `startLoop` could create two rAF loops | Cleanup now happens once after `render()` resolves; `startLoop` is idempotent; import is blocked while rendering |
+| `FBXImporter` | Per-material state survived a new import (stale file IDs). Files added later were never auto-assigned. Every import waited a fixed 1.5 s, and textures that took longer were never awaited. Bump maps were dropped in the Phong→Standard conversion. | Reset state/library/undo on a fresh import, fill empty slots on re-parse, wait only when loads are queued, copy `bumpMap` |
+| Output aspect | Safe frame, camera framing and offline render each had their own aspect table and disagreed on `custom` (1:1 vs 16:9) | Single source: `render/output.ts` |
+| Keyboard | Ctrl-snap never switched off. W/E/R/F fired with Ctrl held. No Ctrl+Y or Cmd support. The `Q` hotkey was advertised but never bound. | All fixed |
+| Camera | Ortho frustum not updated on frame or mode switch; NaN when the panel collapsed; bookmarks ignored FOV/mode | Fixed |
+| HDRI | Concurrent loads raced. A failed load blocked retrying the same file. Blob URLs leaked. | Load token, retry reset, revoke old URL |
+| Security | FBX material names and texture file names went into `innerHTML` unescaped (HTML/script injection from a crafted FBX) | `ui/escape.ts` applied in Panel, TextureSlotUI and TextureReport |
+| Misc | `centerAndNormalize` divided by zero on empty models; no-op gizmo clicks filled the undo stack; custom W/H accepted NaN; concurrent requests for the same texture decoded it twice | Fixed |
+
+## 5. Output quality and robustness (2026-12-13)
+
+| Area | Problem | Change |
+|---|---|---|
+| Offline render sampling | Each sample was tone-mapped and encoded to 8-bit sRGB *before* averaging. Tone mapping is non-linear, so averaged anti-aliased edges came out too dark and soft-shadow penumbras too harsh. | New `render/SampleAccumulator.ts`: each sample renders into a linear HDR half-float target and is summed on the GPU in a float target (half float if `EXT_float_blend` is missing). Tone mapping and sRGB are applied once to the average. No per-sample `getImageData` round trip. Verified: a 1-sample output matches a direct render (mean diff 0.26/255). |
+| Render framing | The render kept the viewport's full vertical extent, but the render frame drawn over the viewport is the output aspect *fitted inside* the viewport. In a viewport narrower than the output, the final image was wider than the framed shot. | `getFrameFitScale()` in `render/output.ts`; the render camera zooms (perspective) or shrinks its frustum (ortho) by that factor. Verified by overlaying the output on the frame at 50% opacity. |
+| GPU context loss | No `webglcontextlost` handler: a driver reset left a black viewport with no message and a render that kept "running". | `ViewportRenderer` prevents the default and pauses drawing. `App` shows a banner, cancels a running render (it fails with a clear message, no partial file), rebuilds PMREM from the in-memory HDRI on restore, and offers Reload after 6 s. Verified with `WEBGL_lose_context`. |
+| `TextureNaming` (found by the new tests) | Any name containing "gl" or "dx" (e.g. **Gl**ass_Normal, Jun**gl**e) set the normal-map convention. With materials `Body` and `Body_Paint`, `Body_Paint_BaseColor` was assigned to `Body`. | The convention is matched only as a whole token or a suffix on a normal token (`NormalDX`). The longest matching material name wins. |
+| Tests | No tests existed. | Vitest (`npm test`, `npm run check` = tsc + tests), 59 tests in 6 files. |
+
+Open issues and the long-term plan are in `docs/ROADMAP.md`.

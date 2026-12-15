@@ -47,6 +47,7 @@ export class GizmoManager {
       const newPos = target.position.clone();
       const newRot = target.rotation.clone();
       const newScale = target.scale.clone();
+      if (prevPos.equals(newPos) && prevScale.equals(newScale) && prevRot.equals(newRot)) return;
 
       const cmd: Command = {
         description: 'Transform model',

@@ -17,6 +17,9 @@ import { getUVCheckerTexture, formatBytes } from '../textures/TextureProcessing'
 import { appState } from './state';
 import { commandStack } from './commands';
 import { showToast } from '../ui/toast';
+import { getRenderAspect, getOutputSize } from '../render/output';
+import { ViewportOverlay, ShadingMode } from '../ui/ViewportOverlay';
+import type { ViewPreset } from '../core/CameraManager';
 
 async function extractDroppedFiles(dataTransfer: DataTransfer): Promise<{ file: File; path: string }[]> {
   const items = dataTransfer.items;
@@ -88,7 +91,31 @@ export class App {
   private _safeFrame: HTMLElement;
   private _axesCanvas: HTMLCanvasElement;
 
-  // Raycaster for material picking
+  // Navigation axes gizmo (clickable)
+  private _axesMatrix = new THREE.Matrix4();
+  private _axesDirs: [THREE.Vector3, string, string, ViewPreset | null][] = [
+    [new THREE.Vector3(1, 0, 0), '#ff5c5c', 'X', 'right'],
+    [new THREE.Vector3(0, 1, 0), '#7bd65c', 'Y', 'top'],
+    [new THREE.Vector3(0, 0, 1), '#5c9dff', 'Z', 'front'],
+    [new THREE.Vector3(-1, 0, 0), '#ff5c5c', '', 'left'],
+    [new THREE.Vector3(0, -1, 0), '#7bd65c', '', null],
+    [new THREE.Vector3(0, 0, -1), '#5c9dff', '', 'back'],
+  ];
+  private _axesHits: { x: number; y: number; view: ViewPreset }[] = [];
+  private _axesHover = -1;
+  private _tmpVec = new THREE.Vector3();
+
+  // Viewport UI
+  private _overlay: ViewportOverlay;
+  private _shading: ShadingMode = 'lit';
+  private _shadingMaterials: Record<Exclude<ShadingMode, 'lit'>, THREE.Material>;
+  private _showSafeFrame = true;
+  private _pickTip: HTMLElement;
+  private _overrideBackdrop = new THREE.Color(0x2b2f36);
+  private _pointerDown: { x: number; y: number } | null = null;
+  private _hoverQueued = false;
+  private _stat = { frames: 0, last: performance.now(), tris: 0, calls: 0 };
+
   private _raycaster = new THREE.Raycaster();
   private _mousePos = new THREE.Vector2();
 
@@ -118,13 +145,34 @@ export class App {
     // Mini axes canvas
     this._axesCanvas = document.createElement('canvas');
     this._axesCanvas.id = 'axes-canvas';
-    this._axesCanvas.width = 80;
-    this._axesCanvas.height = 80;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    this._axesCanvas.width = 96 * dpr;
+    this._axesCanvas.height = 96 * dpr;
+    this._axesCanvas.title = 'Click an axis to look along it';
     viewportContainer.appendChild(this._axesCanvas);
+
+    this._pickTip = document.createElement('div');
+    this._pickTip.className = 'pick-tip';
+    this._pickTip.hidden = true;
+    viewportContainer.appendChild(this._pickTip);
+
+    const checker = getUVCheckerTexture();
+    checker.repeat.set(2, 2);
+    this._shadingMaterials = {
+      clay: new THREE.MeshStandardMaterial({ color: 0xb8b4ae, roughness: 0.65, metalness: 0 }),
+      wire: new THREE.MeshBasicMaterial({ color: 0x9fd0ff, wireframe: true }),
+      uv: new THREE.MeshBasicMaterial({ map: checker }),
+    };
 
     // Panel
     this._panel = new Panel();
     mainArea.appendChild(this._panel.element);
+
+    // Viewport overlays (view bar, stats, empty state, help)
+    this._overlay = new ViewportOverlay(viewportContainer, {
+      onImport: () => this._toolbar.triggerImport(),
+      onImportFolder: () => (this._toolbar.element.querySelector('#folder-input') as HTMLInputElement).click(),
+    });
 
     // Loading overlay & Texture Report
     this._loading = new LoadingOverlay();
@@ -153,6 +201,9 @@ export class App {
       this._cameraManager.controls
     );
 
+    // ---- GPU context loss / restore ----
+    this._setupContextLossHandling(viewportContainer);
+
     // ---- Startup ----
     this._startup();
 
@@ -169,19 +220,62 @@ export class App {
     this._toolbar.onModeChange(mode => this._gizmoManager.setMode(mode));
     this._toolbar.onFrame(() => this._frameModel());
     this._toolbar.onSpaceToggle(space => this._gizmoManager.setSpace(space));
+    this._toolbar.onHelp(() => this._overlay.toggleHelp());
+    this._toolbar.onTogglePanel(() => this._panel.toggleCollapsed());
+    this._toolbar.onOutputClick(() => this._panel.selectTab('render'));
 
-    // ---- Material Picking from Viewport ----
-    viewportContainer.addEventListener('pointerdown', (e) => this._onViewportClick(e));
+    // ---- Panel hooks ----
+    this._panel.onRender(() => this._toggleRender());
+    this._panel.onFrame(() => this._frameModel());
+    this._panel.onViewPreset(v => this._cameraManager.setView(v));
+    this._panel.onPickModeToggle(active => {
+      if (active) showToast('Click the model to select its material. Esc to cancel.', 'info', 3000);
+      else this._pickTip.hidden = true;
+    });
+
+    // ---- Viewport overlay hooks ----
+    this._overlay.onShading(m => { this._shading = m; });
+    this._overlay.onView(v => this._cameraManager.setView(v));
+    this._overlay.onSafeFrame(on => { this._showSafeFrame = on; this._updateSafeFrame(); });
+
+    // ---- Axes gizmo: hover + click to snap view ----
+    this._axesCanvas.addEventListener('pointermove', e => {
+      const idx = this._hitAxes(e);
+      this._axesHover = idx;
+      this._axesCanvas.style.cursor = idx >= 0 ? 'pointer' : 'default';
+    });
+    this._axesCanvas.addEventListener('pointerleave', () => { this._axesHover = -1; });
+    this._axesCanvas.addEventListener('click', e => {
+      const idx = this._hitAxes(e);
+      if (idx >= 0) this._cameraManager.setView(this._axesHits[idx].view);
+    });
+
+    // ---- Material Picking from Viewport (click, not drag, so orbiting still works) ----
+    const canvas = this._viewportRenderer.renderer.domElement;
+    canvas.addEventListener('pointerdown', (e) => { this._pointerDown = { x: e.clientX, y: e.clientY }; });
+    canvas.addEventListener('pointerup', (e) => {
+      const d = this._pointerDown;
+      this._pointerDown = null;
+      if (d && Math.hypot(e.clientX - d.x, e.clientY - d.y) < 5) this._onViewportClick(e);
+    });
+    canvas.addEventListener('pointermove', (e) => this._onViewportHover(e));
+    canvas.addEventListener('pointerleave', () => { this._pickTip.hidden = true; });
 
     // ---- Keyboard shortcuts ----
     document.addEventListener('keydown', (e) => this._onKey(e));
+    // Snap is "hold Ctrl": it used to switch on and never switch off
+    document.addEventListener('keyup', (e) => {
+      if (e.key === 'Control' || e.key === 'Meta') this._gizmoManager.toggleSnap(false);
+    });
+    window.addEventListener('blur', () => this._gizmoManager.toggleSnap(false));
 
     // ---- Drag and drop (files and nested folders) ----
     viewportContainer.addEventListener('dragover', (e) => {
       e.preventDefault();
       viewportContainer.classList.add('drag-over');
     });
-    viewportContainer.addEventListener('dragleave', () => {
+    viewportContainer.addEventListener('dragleave', (e: DragEvent) => {
+      if (e.relatedTarget && viewportContainer.contains(e.relatedTarget as Node)) return;
       viewportContainer.classList.remove('drag-over');
     });
     viewportContainer.addEventListener('drop', async (e: DragEvent) => {
@@ -218,7 +312,11 @@ export class App {
       this._updateSafeFrame();
     }).observe(viewportContainer);
 
-    appState.subscribe(() => this._updateSafeFrame());
+    appState.subscribe(() => {
+      this._updateSafeFrame();
+      this._toolbar.setOutputSummary(this._outputLabel());
+    });
+    this._toolbar.setOutputSummary(this._outputLabel());
 
     // ---- Debug Tools (?debug=1) ----
     this._setupDebugTools();
@@ -258,10 +356,44 @@ export class App {
     setTimeout(() => this._loading.hide(), 300);
   }
 
-  private _onViewportClick(e: PointerEvent): void {
-    if (!this._panel.isPickingMode()) return;
-    if (this._gizmoManager.isDragging) return;
+  private _setupContextLossHandling(container: HTMLElement): void {
+    const banner = document.createElement('div');
+    banner.className = 'vp-alert';
+    banner.setAttribute('role', 'alert');
+    banner.hidden = true;
+    container.appendChild(banner);
+    let giveUpTimer = 0;
 
+    this._viewportRenderer.onContextLost(() => {
+      // An offline render can't continue without the GPU; it will report the error itself.
+      if (this._isRendering) this._offlineRenderer?.cancel();
+      banner.hidden = false;
+      banner.innerHTML = `<span class="spinner"></span><span>The graphics driver reset. Recovering the viewport…</span>`;
+      window.clearTimeout(giveUpTimer);
+      giveUpTimer = window.setTimeout(() => {
+        if (!this._viewportRenderer.contextLost) return;
+        banner.innerHTML = `<span>The GPU did not recover. Reloading the page will restart the app (unsaved changes are lost).</span>
+          <button class="btn btn-sm btn-primary" data-act="reload">Reload</button>`;
+        banner.querySelector('[data-act="reload"]')?.addEventListener('click', () => location.reload());
+      }, 6000);
+    });
+
+    this._viewportRenderer.onContextRestored(() => {
+      window.clearTimeout(giveUpTimer);
+      try {
+        this._envManager.rebuildAfterContextRestore();
+        banner.hidden = true;
+        showToast('Viewport recovered after a graphics driver reset.', 'success');
+      } catch (err) {
+        console.error('Context restore failed:', err);
+        banner.innerHTML = `<span>Could not rebuild the viewport after a GPU reset.</span>
+          <button class="btn btn-sm btn-primary" data-act="reload">Reload</button>`;
+        banner.querySelector('[data-act="reload"]')?.addEventListener('click', () => location.reload());
+      }
+    });
+  }
+
+  private _pickMaterialAt(e: PointerEvent | MouseEvent): string | null {
     const dom = this._viewportRenderer.renderer.domElement;
     const rect = dom.getBoundingClientRect();
     this._mousePos.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
@@ -269,23 +401,55 @@ export class App {
 
     this._raycaster.setFromCamera(this._mousePos, this._cameraManager.camera);
     const intersects = this._raycaster.intersectObjects(this._sceneManager.modelRoot.children, true);
-
     for (const hit of intersects) {
-      if (hit.object instanceof THREE.Mesh) {
-        const mat = Array.isArray(hit.object.material) ? hit.object.material[0] : hit.object.material;
-        if (mat && mat.name) {
-          this._panel.selectMaterialByName(mat.name);
-          this._panel.setPickingMode(false);
-          showToast(`Selected material: "${mat.name}"`, 'success');
-          return;
-        }
-      }
+      if (!(hit.object instanceof THREE.Mesh) || !hit.object.visible) continue;
+      const mats = Array.isArray(hit.object.material) ? hit.object.material : [hit.object.material];
+      // Multi-material meshes: use the face's group material, not always material[0]
+      const mat = mats[hit.face?.materialIndex ?? 0] ?? mats[0];
+      if (mat?.name) return mat.name;
     }
+    return null;
+  }
+
+  private _onViewportClick(e: PointerEvent): void {
+    if (!this._panel.isPickingMode() || this._gizmoManager.isDragging) return;
+    const name = this._pickMaterialAt(e);
+    if (name) {
+      this._panel.selectMaterialByName(name);
+      this._panel.setPickingMode(false);
+      this._pickTip.hidden = true;
+      showToast(`Selected material "${name}"`, 'success', 2500);
+    }
+  }
+
+  /** In pick mode, show the material name under the cursor before clicking. */
+  private _onViewportHover(e: PointerEvent): void {
+    if (!this._panel.isPickingMode() || e.buttons !== 0) {
+      if (!this._pickTip.hidden && !this._panel.isPickingMode()) this._pickTip.hidden = true;
+      return;
+    }
+    if (this._hoverQueued) return;
+    this._hoverQueued = true;
+    requestAnimationFrame(() => {
+      this._hoverQueued = false;
+      const name = this._pickMaterialAt(e);
+      const rect = (this._pickTip.parentElement as HTMLElement).getBoundingClientRect();
+      this._pickTip.hidden = !name;
+      if (name) {
+        this._pickTip.textContent = name;
+        this._pickTip.style.left = `${e.clientX - rect.left + 14}px`;
+        this._pickTip.style.top = `${e.clientY - rect.top + 14}px`;
+      }
+    });
   }
 
   private async _importFiles(
     files: (File | { file: File; path: string })[]
   ): Promise<void> {
+    if (this._isRendering) {
+      showToast('Finish or cancel the current render before importing.', 'info');
+      return;
+    }
     // Dispose old model
     if (this._currentModel) {
       this._gizmoManager.detach();
@@ -298,8 +462,16 @@ export class App {
     const placeholder = this._sceneManager.modelRoot.getObjectByName('__placeholder__');
     if (placeholder) {
       this._sceneManager.modelRoot.remove(placeholder);
-      (placeholder as THREE.Mesh).geometry?.dispose();
+      disposeObject(placeholder);
     }
+
+    // A previous model's gizmo edits live on modelRoot; reset them so the new model is
+    // framed and shadow-fitted correctly. Old undo entries point at disposed objects.
+    this._sceneManager.modelRoot.position.set(0, 0, 0);
+    this._sceneManager.modelRoot.quaternion.identity();
+    this._sceneManager.modelRoot.scale.set(1, 1, 1);
+    this._sceneManager.modelRoot.updateMatrixWorld(true);
+    commandStack.clear();
 
     this._loading.show('Importing FBX & Textures');
 
@@ -347,7 +519,9 @@ export class App {
       } catch { /* ignore */ }
 
       this._loading.hide();
-      showToast(`Loaded: ${result.fbxFileName}`, 'success');
+      this._overlay.setEmptyState(false);
+      this._toolbar.setHasModel(true);
+      showToast(`Loaded ${result.fbxFileName}`, 'success');
     } catch (err) {
       this._loading.hide();
       console.error('Import failed:', err);
@@ -360,6 +534,10 @@ export class App {
   ): Promise<void> {
     if (!hasCachedFBX() || !this._currentModel) {
       showToast('No model loaded in memory to add textures to.', 'info');
+      return;
+    }
+    if (this._isRendering) {
+      showToast('Finish or cancel the current render before adding textures.', 'info');
       return;
     }
 
@@ -418,54 +596,52 @@ export class App {
 
   private async _toggleRender(): Promise<void> {
     if (this._isRendering) {
+      // Just request cancellation; cleanup happens once, below, when render() resolves.
+      // (Previously the viewport loop restarted while tiles were still rendering.)
       this._offlineRenderer?.cancel();
-      this._isRendering = false;
-      this._toolbar.setRenderState(false);
-      this._gizmoManager.setVisible(true);
-      this._viewportRenderer.startLoop(() => this._tick());
-      this._loading.hide();
+      this._loading.setStatus('Cancelling…');
       return;
     }
 
     this._isRendering = true;
     this._toolbar.setRenderState(true);
+    this._panel.setRenderState(true);
     this._gizmoManager.setVisible(false);
     this._viewportRenderer.stopLoop();
-    this._offlineRenderer = new OfflineRenderer();
+    const renderer = new OfflineRenderer();
+    this._offlineRenderer = renderer;
 
     this._loading.show('Rendering', true, () => {
-      this._offlineRenderer?.cancel();
+      renderer.cancel();
+      this._loading.setStatus('Cancelling…');
+    });
+
+    let outcome: 'done' | 'cancelled' | 'error' = 'error';
+    let errorMessage = '';
+    try {
+      outcome = await renderer.render(
+        this._viewportRenderer.renderer,
+        this._sceneManager.scene,
+        this._cameraManager.activeCamera,
+        (tile, total, pct) => this._loading.update(pct, `Tile ${tile} / ${total}`),
+        undefined,
+        (err) => { errorMessage = err.message; },
+      );
+    } catch (err) {
+      errorMessage = (err as Error).message;
+    } finally {
       this._isRendering = false;
+      this._offlineRenderer = null;
       this._toolbar.setRenderState(false);
+      this._panel.setRenderState(false);
       this._gizmoManager.setVisible(true);
       this._viewportRenderer.startLoop(() => this._tick());
       this._loading.hide();
-    });
+    }
 
-    await this._offlineRenderer.render(
-      this._viewportRenderer.renderer,
-      this._sceneManager.scene,
-      this._cameraManager.activeCamera,
-      (tile, total, pct) => {
-        this._loading.update(pct, `Tile ${tile} / ${total}`);
-      },
-      () => {
-        this._isRendering = false;
-        this._toolbar.setRenderState(false);
-        this._gizmoManager.setVisible(true);
-        this._viewportRenderer.startLoop(() => this._tick());
-        this._loading.hide();
-        showToast('Render complete! Check your downloads.', 'success', 5000);
-      },
-      (err) => {
-        this._isRendering = false;
-        this._toolbar.setRenderState(false);
-        this._gizmoManager.setVisible(true);
-        this._viewportRenderer.startLoop(() => this._tick());
-        this._loading.hide();
-        showToast(`Render error: ${err.message}`, 'error', 8000);
-      }
-    );
+    if (outcome === 'done') showToast('Render complete! Check your downloads.', 'success', 5000);
+    else if (outcome === 'cancelled') showToast('Render cancelled.', 'info');
+    else showToast(`Render error: ${errorMessage || 'unknown error'}`, 'error', 8000);
   }
 
   private _frameModel(): void {
@@ -477,21 +653,63 @@ export class App {
   }
 
   private _getRenderAspect(): number {
-    const q = appState.settings.quality;
-    if (q.resolution === 'custom') {
-      return q.customWidth / q.customHeight;
-    }
-    const ratioMap: Record<string, [number, number]> = {
-      '1:1': [1, 1], '16:9': [16, 9], '4:3': [4, 3], '3:2': [3, 2]
-    };
-    const [w, h] = ratioMap[q.aspectRatio] ?? [16, 9];
-    return w / h;
+    return getRenderAspect(appState.settings);
   }
 
   private _onKey(e: KeyboardEvent): void {
-    if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement || e.target instanceof HTMLTextAreaElement) return;
+    // Esc always works: close help, cancel pick mode
+    if (e.key === 'Escape') {
+      if (this._overlay.helpOpen) { this._overlay.hideHelp(); return; }
+      if (this._panel.isPickingMode()) { this._panel.setPickingMode(false); this._pickTip.hidden = true; return; }
+    }
 
-    switch (e.key.toLowerCase()) {
+    const t = e.target as HTMLElement | null;
+    if (t instanceof HTMLInputElement || t instanceof HTMLSelectElement || t instanceof HTMLTextAreaElement || t?.isContentEditable) return;
+    if (this._overlay.helpOpen) return;
+
+    const mod = e.ctrlKey || e.metaKey; // metaKey = Cmd on macOS
+    const key = e.key.toLowerCase();
+
+    if (mod) {
+      if (key === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) commandStack.redo(); else commandStack.undo();
+      } else if (key === 'y') {
+        e.preventDefault();
+        commandStack.redo();
+      } else if (key === 'o') {
+        e.preventDefault();
+        this._toolbar.triggerImport();
+      } else if (e.key === 'Enter') {
+        e.preventDefault();
+        this._toggleRender();
+      }
+      if (e.key === 'Control' || e.key === 'Meta') this._gizmoManager.toggleSnap(true);
+      return; // don't treat Ctrl+R / Ctrl+F etc. as tool hotkeys
+    }
+
+    if (e.altKey) {
+      const tabs = ['scene', 'material', 'camera', 'render'];
+      const n = parseInt(e.key, 10);
+      if (n >= 1 && n <= 4) { e.preventDefault(); this._panel.selectTab(tabs[n - 1]); }
+      return;
+    }
+
+    // Numpad views (Blender/Maya-style)
+    const numpadViews: Record<string, ViewPreset> = { Numpad0: 'persp', Numpad1: 'front', Numpad3: 'right', Numpad7: 'top' };
+    if (numpadViews[e.code]) {
+      e.preventDefault();
+      this._cameraManager.setView(numpadViews[e.code]);
+      return;
+    }
+
+    const shadingKeys: Record<string, ShadingMode> = { '4': 'wire', '5': 'clay', '6': 'lit', '7': 'uv' };
+    if (shadingKeys[e.key] && !e.code.startsWith('Numpad')) {
+      this._overlay.setShading(shadingKeys[e.key]);
+      return;
+    }
+
+    switch (key) {
       case 'w':
         this._gizmoManager.setMode('translate');
         this._toolbar.setActiveMode('translate');
@@ -507,26 +725,79 @@ export class App {
       case 'f':
         this._frameModel();
         break;
-      case 'z':
-        if (e.ctrlKey && e.shiftKey) {
-          commandStack.redo();
-        } else if (e.ctrlKey) {
-          commandStack.undo();
-        }
+      case 'q':
+        this._toolbar.toggleSpace();
         break;
-      case 'control':
-        this._gizmoManager.toggleSnap(true);
+      case 'n':
+        this._panel.toggleCollapsed();
+        break;
+      case '?':
+      case '/': // some keyboards / synthetic events report Shift+/ as '/'
+        if (e.key === '?' || e.shiftKey) this._overlay.toggleHelp();
         break;
     }
   }
 
   private _tick(): void {
+    const renderer = this._viewportRenderer.renderer;
+    const scene = this._sceneManager.scene;
+    const camera = this._cameraManager.camera;
+    const tc = this._gizmoManager.transformControls;
+
     this._cameraManager.update();
+    // The gizmo kept the camera it was created with, so it broke after switching to ortho
+    if (tc.camera !== camera) tc.camera = camera;
     this._drawAxes();
-    this._viewportRenderer.renderer.render(
-      this._sceneManager.scene,
-      this._cameraManager.camera
-    );
+
+    if (this._shading === 'lit') {
+      renderer.render(scene, camera);
+      this._stat.tris = renderer.info.render.triangles;
+      this._stat.calls = renderer.info.render.calls;
+    } else {
+      // Override pass for the model only; the gizmo is drawn on top in a second pass.
+      const helper = tc.getHelper();
+      const ground = this._sceneManager.groundPlane;
+      const helperVis = helper.visible;
+      const groundVis = ground.visible;
+      const bg = scene.background;
+      // overrideMaterial also hits three's internal HDRI background box, so use a neutral backdrop
+      scene.background = this._overrideBackdrop;
+      helper.visible = false;
+      ground.visible = false; // the override would turn the invisible shadow catcher into a solid floor
+      scene.overrideMaterial = this._shadingMaterials[this._shading];
+      renderer.render(scene, camera);
+      this._stat.tris = renderer.info.render.triangles;
+      this._stat.calls = renderer.info.render.calls;
+      scene.overrideMaterial = null;
+      ground.visible = groundVis;
+      scene.background = bg;
+      helper.visible = helperVis;
+      if (helperVis) {
+        renderer.autoClear = false;
+        renderer.render(helper, camera);
+        renderer.autoClear = true;
+      }
+    }
+
+    // Stats, refreshed twice a second
+    this._stat.frames++;
+    const now = performance.now();
+    if (now - this._stat.last >= 500) {
+      this._overlay.setStats({
+        fps: (this._stat.frames * 1000) / (now - this._stat.last),
+        triangles: this._stat.tris,
+        drawCalls: this._stat.calls,
+        textures: renderer.info.memory.textures,
+        outputLabel: this._outputLabel(),
+      });
+      this._stat.frames = 0;
+      this._stat.last = now;
+    }
+  }
+
+  private _outputLabel(): string {
+    const { w, h } = getOutputSize(appState.settings);
+    return `${w} × ${h}`;
   }
 
   private _updateSafeFrame(): void {
@@ -535,20 +806,9 @@ export class App {
     const vw = container.clientWidth;
     const vh = container.clientHeight;
 
-    const q = appState.settings.quality;
-    let aspectW = 1, aspectH = 1;
-
-    if (q.resolution === 'custom') {
-      aspectW = q.customWidth;
-      aspectH = q.customHeight;
-    } else {
-      const ratioMap: Record<string, [number, number]> = {
-        '1:1': [1, 1], '16:9': [16, 9], '4:3': [4, 3], '3:2': [3, 2]
-      };
-      [aspectW, aspectH] = ratioMap[q.aspectRatio] ?? [1, 1];
-    }
-
-    const aspect = aspectW / aspectH;
+    if (vw <= 0 || vh <= 0) return;
+    // Same aspect the offline renderer uses (they disagreed for "custom": 1:1 vs 16:9)
+    const aspect = this._getRenderAspect();
     let fw: number, fh: number;
     if (vw / vh > aspect) {
       fh = vh;
@@ -558,55 +818,81 @@ export class App {
       fh = fw / aspect;
     }
 
-    this._safeFrame.style.display = 'block';
+    this._safeFrame.style.display = this._showSafeFrame ? 'block' : 'none';
     this._safeFrame.style.width = `${fw}px`;
     this._safeFrame.style.height = `${fh}px`;
     this._safeFrame.style.left = `${(vw - fw) / 2}px`;
     this._safeFrame.style.top = `${(vh - fh) / 2}px`;
   }
 
+  private _hitAxes(e: MouseEvent): number {
+    const rect = this._axesCanvas.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+    let best = -1, bestD = 11;
+    this._axesHits.forEach((h, i) => {
+      const d = Math.hypot(h.x - x, h.y - y);
+      if (d < bestD) { bestD = d; best = i; }
+    });
+    return best;
+  }
+
   private _drawAxes(): void {
     const cam = this._cameraManager.camera;
     const ctx = this._axesCanvas.getContext('2d')!;
-    const size = 80;
+    const size = 96;
+    const dpr = this._axesCanvas.width / size;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, size, size);
 
-    const cx = size / 2;
-    const cy = size / 2;
-    const r = 28;
+    const cx = size / 2, cy = size / 2, r = 32;
+    const mat = this._axesMatrix.extractRotation(cam.matrixWorldInverse);
 
-    const mat = new THREE.Matrix4().extractRotation(cam.matrixWorldInverse);
-    const dirs: [THREE.Vector3, string, string][] = [
-      [new THREE.Vector3(1, 0, 0), '#e05252', 'X'],
-      [new THREE.Vector3(0, 1, 0), '#52c052', 'Y'],
-      [new THREE.Vector3(0, 0, 1), '#5280e0', 'Z'],
-    ];
+    const items = this._axesDirs.map(([v, color, label, view]) => {
+      const p = this._tmpVec.copy(v).applyMatrix4(mat);
+      return { x: cx + p.x * r, y: cy - p.y * r, z: p.z, color, label, view };
+    }).sort((a, b) => a.z - b.z);
 
-    const projected = dirs.map(([v, color, label]) => {
-      const vv = v.clone().applyMatrix4(mat);
-      return { vv, color, label };
-    }).sort((a, b) => a.vv.z - b.vv.z);
-
-    projected.forEach(({ vv, color, label }) => {
-      const ex = cx + vv.x * r;
-      const ey = cy - vv.y * r;
-      ctx.beginPath();
-      ctx.moveTo(cx, cy);
-      ctx.lineTo(ex, ey);
-      ctx.strokeStyle = color;
-      ctx.lineWidth = 2;
-      ctx.stroke();
-      ctx.fillStyle = color;
-      ctx.font = 'bold 10px sans-serif';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(label, ex + (ex - cx) * 0.3, ey + (ey - cy) * 0.3);
-    });
-
+    // Background disc on hover for discoverability
     ctx.beginPath();
-    ctx.arc(cx, cy, 3, 0, Math.PI * 2);
-    ctx.fillStyle = '#ccc';
+    ctx.arc(cx, cy, r + 12, 0, Math.PI * 2);
+    ctx.fillStyle = this._axesHover >= 0 ? 'rgba(255,255,255,0.06)' : 'rgba(0,0,0,0)';
     ctx.fill();
+
+    this._axesHits = [];
+    items.forEach(it => {
+      const positive = it.label !== '';
+      if (positive) {
+        ctx.beginPath();
+        ctx.moveTo(cx, cy);
+        ctx.lineTo(it.x, it.y);
+        ctx.strokeStyle = it.color;
+        ctx.globalAlpha = 0.9;
+        ctx.lineWidth = 2;
+        ctx.stroke();
+      }
+      const hitIdx = it.view ? this._axesHits.length : -1;
+      const hovered = hitIdx >= 0 && hitIdx === this._axesHover;
+      ctx.globalAlpha = positive ? 1 : 0.45;
+      ctx.beginPath();
+      ctx.arc(it.x, it.y, positive ? (hovered ? 9 : 7.5) : (hovered ? 6.5 : 5), 0, Math.PI * 2);
+      ctx.fillStyle = it.color;
+      ctx.fill();
+      if (hovered) {
+        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = '#fff';
+        ctx.stroke();
+      }
+      ctx.globalAlpha = 1;
+      if (positive) {
+        ctx.fillStyle = '#10131a';
+        ctx.font = '700 9px system-ui, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(it.label, it.x, it.y + 0.5);
+      }
+      if (it.view) this._axesHits.push({ x: it.x, y: it.y, view: it.view });
+    });
   }
 
   /**
@@ -679,6 +965,7 @@ export class App {
     };
 
     if (isDebug) {
+      (window as any).__APP__ = this; // inspect UI/state from the console in debug mode only
       console.log('🐞 Debug tools active! Access window.__RENDER_DEBUG__:');
       console.log('  toggleUVChecker()');
       console.log('  getResolverLog()');

@@ -8,6 +8,9 @@ export class ViewportRenderer {
   private _resizeObserver: ResizeObserver;
   private _animFrameId: number | null = null;
   private _paused = false;
+  private _contextLost = false;
+  private _lostListeners = new Set<() => void>();
+  private _restoredListeners = new Set<() => void>();
 
   constructor(container: HTMLElement) {
     this._container = container;
@@ -31,6 +34,21 @@ export class ViewportRenderer {
 
     this._resizeObserver = new ResizeObserver(() => this._resize());
     this._resizeObserver.observe(container);
+
+    // GPU driver resets (TDR, out of VRAM, sleep/resume) drop the WebGL context. Calling
+    // preventDefault() tells the browser we can handle a restore; three.js then re-creates its
+    // GL state, and listeners rebuild anything that only lived on the GPU.
+    this._canvas.addEventListener('webglcontextlost', (e) => {
+      e.preventDefault();
+      this._contextLost = true;
+      console.warn('WebGL context lost');
+      this._lostListeners.forEach(fn => fn());
+    });
+    this._canvas.addEventListener('webglcontextrestored', () => {
+      this._contextLost = false;
+      console.info('WebGL context restored');
+      this._restoredListeners.forEach(fn => fn());
+    });
 
     document.addEventListener('visibilitychange', () => {
       this._paused = document.hidden;
@@ -60,9 +78,10 @@ export class ViewportRenderer {
   }
 
   startLoop(renderFn: () => void): void {
+    this.stopLoop();
     const loop = () => {
       this._animFrameId = requestAnimationFrame(loop);
-      if (!this._paused) renderFn();
+      if (!this._paused && !this._contextLost) renderFn();
     };
     loop();
   }
@@ -73,6 +92,13 @@ export class ViewportRenderer {
       this._animFrameId = null;
     }
   }
+
+  get contextLost(): boolean {
+    return this._contextLost;
+  }
+
+  onContextLost(fn: () => void): void { this._lostListeners.add(fn); }
+  onContextRestored(fn: () => void): void { this._restoredListeners.add(fn); }
 
   get size(): { width: number; height: number } {
     return { width: this._canvas.clientWidth, height: this._canvas.clientHeight };

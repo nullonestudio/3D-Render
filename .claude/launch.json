@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "render-app",
+      "runtimeExecutable": "npm",
+      "runtimeArgs": ["--prefix", "render-app", "run", "dev"],
+      "port": 5173
+    }
+  ]
+}

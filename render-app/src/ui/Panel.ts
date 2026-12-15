@@ -1,12 +1,107 @@
 import * as THREE from 'three';
 import { appState } from '../app/state';
-import { CameraManager } from '../core/CameraManager';
+import { CameraManager, ViewPreset } from '../core/CameraManager';
 import { TextureSlotUI } from './TextureSlotUI';
 import { syncAllMaterials } from '../textures/TextureSlots';
+import { escapeHtml } from './escape';
+import { icon } from './icons';
+import { prefs, savePrefs } from './prefs';
+import { DEFAULT_SETTINGS, RenderSettings } from '../types/settings';
+import { getOutputSize, MIN_OUTPUT_DIM, MAX_OUTPUT_DIM } from '../render/output';
+
+// ---------------------------------------------------------------------------
+// Settings path helpers ("light.intensity" <-> settings.light.intensity)
+// ---------------------------------------------------------------------------
+function getPath(obj: any, path: string): any {
+  return path.split('.').reduce((o, k) => (o == null ? o : o[k]), obj);
+}
+function setPath(obj: any, path: string, value: unknown): void {
+  const keys = path.split('.');
+  const last = keys.pop()!;
+  const target = keys.reduce((o, k) => o[k], obj);
+  target[last] = value;
+}
 
 function fovToMM(fov: number): number {
   return Math.round(18 / Math.tan((fov * Math.PI) / 360));
 }
+
+type Option = [value: string | number, label: string];
+type BindType = 'number' | 'string' | 'bool' | 'auto';
+
+// ---------------------------------------------------------------------------
+// Field markup builders. Every control carries data-bind="<settings path>" and
+// is kept in sync with appState by Panel._refresh().
+// ---------------------------------------------------------------------------
+function slider(path: string, label: string, min: number, max: number, step: number, unit = '', hint = ''): string {
+  return `
+  <div class="field" data-field="${path}" ${hint ? `title="${escapeHtml(hint)}"` : ''}>
+    <span class="field-label" data-reset="${path}" title="Double-click to reset">${label}</span>
+    <div class="field-control slider-control">
+      <input type="range" data-bind="${path}" data-type="number" min="${min}" max="${max}" step="${step}" aria-label="${label}">
+      <div class="num-wrap">
+        <input type="number" class="num" data-bind="${path}" data-type="number" min="${min}" max="${max}" step="${step}" aria-label="${label} value">
+        ${unit ? `<span class="unit">${unit}</span>` : ''}
+      </div>
+    </div>
+  </div>`;
+}
+
+function select(path: string, label: string, options: Option[], type: BindType = 'string'): string {
+  return `
+  <div class="field">
+    <span class="field-label" data-reset="${path}" title="Double-click to reset">${label}</span>
+    <div class="field-control">
+      <select data-bind="${path}" data-type="${type}" aria-label="${label}">
+        ${options.map(([v, l]) => `<option value="${v}">${l}</option>`).join('')}
+      </select>
+    </div>
+  </div>`;
+}
+
+function segmented(path: string, label: string, options: Option[], type: BindType = 'string'): string {
+  return `
+  <div class="field">
+    <span class="field-label">${label}</span>
+    <div class="field-control segmented" role="radiogroup" data-seg="${path}" data-type="${type}">
+      ${options.map(([v, l]) => `<button type="button" role="radio" data-value="${v}">${l}</button>`).join('')}
+    </div>
+  </div>`;
+}
+
+function toggle(path: string, label: string, hint = ''): string {
+  return `
+  <label class="toggle-field" ${hint ? `title="${escapeHtml(hint)}"` : ''}>
+    <span>${label}</span>
+    <input type="checkbox" class="switch" data-bind="${path}" data-type="bool">
+  </label>`;
+}
+
+function color(path: string, label: string): string {
+  return `
+  <div class="field">
+    <span class="field-label" data-reset="${path}" title="Double-click to reset">${label}</span>
+    <div class="field-control">
+      <input type="color" data-bind="${path}" data-type="string" aria-label="${label}">
+      <span class="color-hex" data-hex="${path}"></span>
+    </div>
+  </div>`;
+}
+
+function section(id: string, title: string, body: string): string {
+  const open = !prefs.closedSections.includes(id);
+  return `<details class="section" data-sec="${id}" ${open ? 'open' : ''}>
+    <summary>${icon('chevron', 14)}<span>${title}</span></summary>
+    <div class="section-body">${body}</div>
+  </details>`;
+}
+
+const TABS: { id: string; label: string; icon: string }[] = [
+  { id: 'scene', label: 'Scene', icon: 'sun' },
+  { id: 'material', label: 'Material', icon: 'material' },
+  { id: 'camera', label: 'Camera', icon: 'camera' },
+  { id: 'render', label: 'Render', icon: 'settings' },
+];
 
 export class Panel {
   private _el: HTMLElement;
@@ -15,9 +110,13 @@ export class Panel {
   private _sceneRoot: THREE.Object3D | null = null;
   private _isPickingMode = false;
   private _onPickModeToggle?: (active: boolean) => void;
+  private _onRender?: () => void;
+  private _onViewPreset?: (preset: ViewPreset) => void;
+  private _onFrame?: () => void;
+  private _syncQueued = false;
 
   constructor() {
-    this._el = document.createElement('div');
+    this._el = document.createElement('aside');
     this._el.id = 'properties-panel';
     this._el.innerHTML = this._buildHTML();
     document.body.appendChild(this._el);
@@ -26,10 +125,18 @@ export class Panel {
     this._textureSlotUI = new TextureSlotUI(slotMount);
 
     this._bindAll();
+    this._setupResizer();
+    this._setupRangeFill(slotMount);
+    this.setCollapsed(prefs.panelCollapsed);
+    this.selectTab(prefs.activeTab);
+    this._refresh();
+    appState.subscribe(() => this._refresh());
   }
 
+  // ---------------------------------------------------------------- public API
   setCameraManager(mgr: CameraManager): void {
     this._cameraManager = mgr;
+    this._refreshBookmarks();
   }
 
   setSceneRoot(root: THREE.Object3D | null): void {
@@ -37,9 +144,10 @@ export class Panel {
     this._textureSlotUI.setSceneRoot(root);
   }
 
-  onPickModeToggle(fn: (active: boolean) => void): void {
-    this._onPickModeToggle = fn;
-  }
+  onPickModeToggle(fn: (active: boolean) => void): void { this._onPickModeToggle = fn; }
+  onRender(fn: () => void): void { this._onRender = fn; }
+  onViewPreset(fn: (preset: ViewPreset) => void): void { this._onViewPreset = fn; }
+  onFrame(fn: () => void): void { this._onFrame = fn; }
 
   isPickingMode(): boolean {
     return this._isPickingMode;
@@ -47,25 +155,63 @@ export class Panel {
 
   setPickingMode(active: boolean): void {
     this._isPickingMode = active;
-    const btn = this._el.querySelector('#btn-pick-mat');
-    if (btn) {
-      btn.classList.toggle('active', active);
-    }
+    this._el.querySelector('#btn-pick-mat')?.classList.toggle('active', active);
+    document.getElementById('viewport-container')?.classList.toggle('picking', active);
+  }
+
+  selectTab(id: string): void {
+    if (!TABS.some(t => t.id === id)) id = 'scene';
+    this._el.querySelectorAll<HTMLElement>('.tab-btn').forEach(b => {
+      const on = b.dataset.tab === id;
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-selected', String(on));
+    });
+    this._el.querySelectorAll<HTMLElement>('.tab-page').forEach(p => {
+      p.hidden = p.dataset.tab !== id;
+    });
+    if (this.collapsed) this.setCollapsed(false);
+    savePrefs({ activeTab: id });
+  }
+
+  get collapsed(): boolean {
+    return this._el.classList.contains('collapsed');
+  }
+
+  setCollapsed(collapsed: boolean): void {
+    this._el.classList.toggle('collapsed', collapsed);
+    savePrefs({ panelCollapsed: collapsed });
+    window.dispatchEvent(new Event('resize'));
+  }
+
+  toggleCollapsed(): void {
+    this.setCollapsed(!this.collapsed);
+  }
+
+  setRenderState(rendering: boolean): void {
+    const btn = this._el.querySelector('#panel-render-btn') as HTMLButtonElement | null;
+    if (!btn) return;
+    btn.classList.toggle('rendering', rendering);
+    btn.innerHTML = rendering ? `${icon('stop')}<span>Cancel Render</span>` : `${icon('play')}<span>Render Image</span>`;
   }
 
   updateMaterials(matNames: string[]): void {
     const sel = this._el.querySelector('#p-mat-select') as HTMLSelectElement;
+    const count = this._el.querySelector('#mat-count') as HTMLElement;
     if (!sel) return;
 
+    if (count) count.textContent = matNames.length ? String(matNames.length) : '';
+
     if (matNames.length === 0) {
-      sel.innerHTML = `<option value="">(No materials)</option>`;
+      sel.innerHTML = `<option value="">No materials — import a model</option>`;
+      sel.disabled = true;
       this._textureSlotUI.setSelectedMaterial(null);
       return;
     }
 
+    sel.disabled = false;
     const currentVal = sel.value;
     sel.innerHTML = matNames
-      .map(name => `<option value="${name}" ${name === currentVal ? 'selected' : ''}>${name}</option>`)
+      .map(name => `<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`)
       .join('');
 
     const target = matNames.includes(currentVal) ? currentVal : matNames[0];
@@ -76,318 +222,461 @@ export class Panel {
   selectMaterialByName(name: string): void {
     const sel = this._el.querySelector('#p-mat-select') as HTMLSelectElement;
     if (!sel) return;
-
     for (let i = 0; i < sel.options.length; i++) {
       if (sel.options[i].value === name) {
         sel.selectedIndex = i;
         this._textureSlotUI.setSelectedMaterial(name);
+        this.selectTab('material');
         return;
       }
     }
   }
 
+  get element(): HTMLElement { return this._el; }
+
+  // ---------------------------------------------------------------- markup
   private _buildHTML(): string {
-    const s = appState.settings;
+    const tabs = TABS.map(t => `
+      <button class="tab-btn" role="tab" data-tab="${t.id}" title="${t.label}">
+        ${icon(t.icon, 16)}<span>${t.label}</span>
+      </button>`).join('');
+
+    const scene = [
+      section('light', 'Key Light', [
+        slider('light.intensity', 'Intensity', 0, 5, 0.1),
+        color('light.color', 'Color'),
+        `<div class="field"><span class="field-label">Direction</span>
+          <div class="field-control"><div class="light-dial" id="light-dial" title="Drag to aim the light (azimuth / elevation)">
+            <div class="light-dial-dot"></div></div>
+            <div class="light-dial-readout"><span id="dial-az"></span><span id="dial-el"></span></div>
+          </div></div>`,
+        slider('light.azimuth', 'Azimuth', 0, 360, 1, '°'),
+        slider('light.elevation', 'Elevation', 5, 90, 1, '°'),
+        slider('light.shadowSoftness', 'Softness', 1, 8, 0.2, '', 'Shadow blur radius; also the area-light size in final renders'),
+        toggle('light.groundVisible', 'Ground shadow catcher', 'Invisible ground plane that only receives shadows'),
+      ].join('')),
+      section('env', 'Environment', [
+        `<div class="field"><span class="field-label">HDRI</span>
+          <div class="field-control file-control">
+            <button type="button" class="btn btn-sm" id="btn-hdri">${icon('image', 14)}<span>Load…</span></button>
+            <span class="file-chip" id="hdri-name" title="Current environment map">Default studio</span>
+            <input type="file" id="p-env-hdri" accept=".hdr,.exr" hidden>
+          </div></div>`,
+        slider('environment.intensity', 'Intensity', 0, 3, 0.05),
+        slider('environment.rotation', 'Rotation', 0, 360, 1, '°'),
+        toggle('environment.showBackground', 'Show background', 'Show the HDRI behind the model in the viewport and renders'),
+      ].join('')),
+    ].join('');
+
+    const material = [
+      section('mat', 'Material', `
+        <div class="field">
+          <span class="field-label">Active <span class="count-badge" id="mat-count"></span></span>
+          <div class="field-control">
+            <select id="p-mat-select" aria-label="Active material" disabled><option value="">No materials — import a model</option></select>
+            <button id="btn-pick-mat" class="btn btn-icon" title="Pick a material by clicking the model (Esc to cancel)">${icon('target', 15)}</button>
+          </div>
+        </div>
+        ${select('textures.viewportMaxSize', 'Texture cap', [[1024, '1024 px'], [2048, '2048 px'], [4096, '4096 px'], ['original', 'Full resolution']], 'auto')}
+        <p class="hint">Viewport only. Final renders always use full-resolution textures.</p>
+        <div id="texture-slots-mount"></div>`),
+      section('surface', 'Untextured Surfaces', `
+        <p class="hint">Applies only to channels without a roughness or metalness map.</p>
+        ${slider('material.roughness', 'Roughness', 0.05, 1, 0.05)}
+        ${slider('material.metalness', 'Metalness', 0, 1, 0.05)}`),
+    ].join('');
+
+    const camera = [
+      section('view', 'View', `
+        ${segmented('camera.mode', 'Projection', [['perspective', 'Persp'], ['orthographic', 'Ortho']])}
+        <div class="field"><span class="field-label">Look from</span>
+          <div class="field-control btn-row">
+            <button class="btn btn-sm" data-view="persp" title="Perspective view (Numpad 0)">3/4</button>
+            <button class="btn btn-sm" data-view="front" title="Front view (Numpad 1)">Front</button>
+            <button class="btn btn-sm" data-view="right" title="Right view (Numpad 3)">Right</button>
+            <button class="btn btn-sm" data-view="top" title="Top view (Numpad 7)">Top</button>
+          </div></div>
+        <div class="btn-row full">
+          <button class="btn" id="p-cam-frame">${icon('frame', 14)}<span>Frame model</span><kbd>F</kbd></button>
+          <button class="btn" id="p-cam-reset">${icon('reset', 14)}<span>Reset</span></button>
+        </div>`),
+      section('lens', 'Lens & Exposure', `
+        ${slider('camera.fov', 'Field of view', 10, 120, 1, '°')}
+        <p class="hint inline-hint" id="fov-mm"></p>
+        ${slider('camera.exposure', 'Exposure', 0.1, 5, 0.05)}
+        ${select('camera.toneMapping', 'Tone mapping', [['ACES', 'ACES Filmic'], ['AgX', 'AgX'], ['Neutral', 'Khronos Neutral'], ['None', 'None (linear)']])}`),
+      section('bookmarks', 'Bookmarks', `
+        <form class="bookmark-form" id="bookmark-form">
+          <input type="text" id="p-bookmark-name" placeholder="Bookmark name" maxlength="40" aria-label="Bookmark name">
+          <button class="btn btn-sm" type="submit">${icon('bookmark', 14)}<span>Save</span></button>
+        </form>
+        <div id="bookmark-list"></div>`),
+    ].join('');
+
+    const render = [
+      section('output', 'Output', `
+        ${select('quality.resolution', 'Resolution', [['1k', '1K'], ['2k', '2K'], ['4k', '4K'], ['8k', '8K'], ['custom', 'Custom']])}
+        ${select('quality.aspectRatio', 'Aspect', [['16:9', '16:9 Wide'], ['3:2', '3:2 Photo'], ['4:3', '4:3 Standard'], ['1:1', '1:1 Square'], ['custom', 'Custom']])}
+        <div class="field-pair" data-show-if="custom">
+          <div class="field"><span class="field-label">Width</span><div class="field-control"><div class="num-wrap wide"><input type="number" class="num" data-bind="quality.customWidth" data-type="number" min="${MIN_OUTPUT_DIM}" max="${MAX_OUTPUT_DIM}" step="1"><span class="unit">px</span></div></div></div>
+          <div class="field"><span class="field-label">Height</span><div class="field-control"><div class="num-wrap wide"><input type="number" class="num" data-bind="quality.customHeight" data-type="number" min="${MIN_OUTPUT_DIM}" max="${MAX_OUTPUT_DIM}" step="1"><span class="unit">px</span></div></div></div>
+        </div>
+        ${toggle('quality.transparentBackground', 'Transparent background', 'PNG with alpha; the background is removed')}`),
+      section('quality', 'Quality', `
+        ${segmented('quality.pixelQuality', 'Samples', [[1, '1'], [4, '4'], [16, '16'], [64, '64']], 'number')}
+        <p class="hint">More samples = smoother edges and softer shadows, slower render.</p>
+        ${select('quality.atlasQuality', 'Shadow detail', [['low', 'Low'], ['medium', 'Medium'], ['high', 'High'], ['ultra', 'Ultra']])}`),
+      `<div class="render-card">
+         <div class="render-summary" id="render-summary"></div>
+         <button class="btn btn-primary btn-render" id="panel-render-btn">${icon('play')}<span>Render Image</span></button>
+         <div class="hint center">Shortcut <kbd>Ctrl</kbd> + <kbd>Enter</kbd> · saved as PNG to Downloads</div>
+       </div>`,
+    ].join('');
+
     return `
-<div class="panel-header">Properties</div>
+<div class="panel-resizer" title="Drag to resize"></div>
+<nav class="panel-tabs" role="tablist">${tabs}</nav>
 <div class="panel-body">
-  <!-- Light -->
-  <details open><summary>💡 Light</summary>
-    <label>Type<select id="p-light-type">
-      <option value="directional" ${s.light.type === 'directional' ? 'selected' : ''}>Directional</option>
-      <option value="point" ${s.light.type === 'point' ? 'selected' : ''}>Point</option>
-      <option value="spot" ${s.light.type === 'spot' ? 'selected' : ''}>Spot</option>
-    </select></label>
-    <label>Color<input type="color" id="p-light-color" value="${s.light.color}"></label>
-    <label>Intensity<input type="range" id="p-light-intensity" min="0" max="5" step="0.1" value="${s.light.intensity}"><span id="v-light-intensity">${s.light.intensity.toFixed(1)}</span></label>
-    <label>Azimuth<input type="range" id="p-light-azimuth" min="0" max="360" step="1" value="${s.light.azimuth}"><span id="v-light-azimuth">${s.light.azimuth}°</span></label>
-    <label>Elevation<input type="range" id="p-light-elevation" min="5" max="90" step="1" value="${s.light.elevation}"><span id="v-light-elevation">${s.light.elevation}°</span></label>
-    <label>Softness<input type="range" id="p-light-softness" min="1" max="8" step="0.2" value="${s.light.shadowSoftness}"><span id="v-light-softness">${s.light.shadowSoftness.toFixed(1)}</span></label>
-    <label class="checkbox-label"><input type="checkbox" id="p-ground-visible" ${s.light.groundVisible !== false ? 'checked' : ''}> Ground Shadow Catcher</label>
-  </details>
-
-  <!-- Environment -->
-  <details open><summary>🌐 Environment</summary>
-    <label>HDRI<input type="file" id="p-env-hdri" accept=".hdr,.exr"></label>
-    <label>Intensity<input type="range" id="p-env-intensity" min="0" max="3" step="0.05" value="${s.environment.intensity}"><span id="v-env-intensity">${s.environment.intensity.toFixed(2)}</span></label>
-    <label>Rotation<input type="range" id="p-env-rotation" min="0" max="360" step="1" value="${s.environment.rotation}"><span id="v-env-rotation">${s.environment.rotation}°</span></label>
-    <label class="checkbox-label" title="Toggles visible 360 skybox in viewport"><input type="checkbox" id="p-env-bg" ${s.environment.showBackground ? 'checked' : ''}> Show Skybox (Viewport)</label>
-  </details>
-
-  <!-- Materials & Textures (PBR Maps) -->
-  <details open id="sec-materials"><summary>🎨 Materials & Textures</summary>
-    <div style="display:flex;gap:4px;align-items:flex-end;">
-      <label style="flex:1;margin-bottom:0">Active Material
-        <select id="p-mat-select">
-          <option value="">(No materials)</option>
-        </select>
-      </label>
-      <button id="btn-pick-mat" class="btn-pick" title="Pick material by clicking mesh in viewport">🎯 Pick</button>
-    </div>
-
-    <label style="margin-top:6px">Viewport Texture Cap
-      <select id="p-tex-viewport-cap">
-        <option value="1024" ${s.textures.viewportMaxSize === 1024 ? 'selected' : ''}>1024 px</option>
-        <option value="2048" ${s.textures.viewportMaxSize === 2048 ? 'selected' : ''}>2048 px (Default)</option>
-        <option value="4096" ${s.textures.viewportMaxSize === 4096 ? 'selected' : ''}>4096 px</option>
-        <option value="original" ${s.textures.viewportMaxSize === 'original' ? 'selected' : ''}>Original (Full Res)</option>
-      </select>
-    </label>
-
-    <div id="texture-slots-mount"></div>
-  </details>
-
-  <!-- Surface / Material Finish for Untextured Surfaces -->
-  <details open><summary>✨ Surface & Sheen (Untextured)</summary>
-    <p class="section-hint">Only affects materials without roughness or metalness maps.</p>
-    <label>Roughness<input type="range" id="p-mat-roughness" min="0.05" max="1.0" step="0.05" value="${s.material.roughness}"><span id="v-mat-roughness">${s.material.roughness.toFixed(2)}</span></label>
-    <label>Metalness<input type="range" id="p-mat-metalness" min="0.0" max="1.0" step="0.05" value="${s.material.metalness}"><span id="v-mat-metalness">${s.material.metalness.toFixed(2)}</span></label>
-  </details>
-
-  <!-- Quality -->
-  <details open><summary>⚙️ Quality & Framing</summary>
-    <label>Atlas Quality<select id="p-atlas-quality">
-      <option value="low" ${s.quality.atlasQuality === 'low' ? 'selected' : ''}>Low</option>
-      <option value="medium" ${s.quality.atlasQuality === 'medium' ? 'selected' : ''}>Medium</option>
-      <option value="high" ${s.quality.atlasQuality === 'high' ? 'selected' : ''}>High</option>
-      <option value="ultra" ${s.quality.atlasQuality === 'ultra' ? 'selected' : ''}>Ultra</option>
-    </select></label>
-    <label>AA Samples<select id="p-pixel-quality">
-      <option value="1" ${s.quality.pixelQuality === 1 ? 'selected' : ''}>1 (Off)</option>
-      <option value="4" ${s.quality.pixelQuality === 4 ? 'selected' : ''}>4 (Soft Area Light)</option>
-      <option value="16" ${s.quality.pixelQuality === 16 ? 'selected' : ''}>16 (High Quality)</option>
-      <option value="64" ${s.quality.pixelQuality === 64 ? 'selected' : ''}>64 (Ultra Soft)</option>
-    </select></label>
-    <label>Resolution<select id="p-resolution">
-      <option value="1k" ${s.quality.resolution === '1k' ? 'selected' : ''}>1K</option>
-      <option value="2k" ${s.quality.resolution === '2k' ? 'selected' : ''}>2K</option>
-      <option value="4k" ${s.quality.resolution === '4k' ? 'selected' : ''}>4K</option>
-      <option value="8k" ${s.quality.resolution === '8k' ? 'selected' : ''}>8K</option>
-      <option value="custom" ${s.quality.resolution === 'custom' ? 'selected' : ''}>Custom</option>
-    </select></label>
-    <label>Aspect Ratio<select id="p-aspect">
-      <option value="16:9" ${s.quality.aspectRatio === '16:9' ? 'selected' : ''}>16:9 (Wide / Recommended)</option>
-      <option value="3:2" ${s.quality.aspectRatio === '3:2' ? 'selected' : ''}>3:2 (Photo)</option>
-      <option value="4:3" ${s.quality.aspectRatio === '4:3' ? 'selected' : ''}>4:3 (Standard)</option>
-      <option value="1:1" ${s.quality.aspectRatio === '1:1' ? 'selected' : ''}>1:1 (Square)</option>
-      <option value="custom" ${s.quality.aspectRatio === 'custom' ? 'selected' : ''}>Custom</option>
-    </select></label>
-    <div id="custom-res-row" style="display:${s.quality.resolution === 'custom' ? 'block' : 'none'}">
-      <label>Width<input type="number" id="p-custom-w" value="${s.quality.customWidth}" min="64" max="16384"></label>
-      <label>Height<input type="number" id="p-custom-h" value="${s.quality.customHeight}" min="64" max="16384"></label>
-    </div>
-    <label class="checkbox-label" title="Render PNG with transparent alpha background"><input type="checkbox" id="p-transparent-bg" ${s.quality.transparentBackground ? 'checked' : ''}> Transparent PNG Output</label>
-    <label class="checkbox-label" title="Darkens contacts and recesses"><input type="checkbox" id="p-quality-ao" ${s.quality.ambientOcclusion !== false ? 'checked' : ''}> Contact Shadows & AO</label>
-  </details>
-
-  <!-- Camera -->
-  <details open><summary>📷 Camera</summary>
-    <label>Mode<select id="p-cam-mode">
-      <option value="perspective" ${s.camera.mode === 'perspective' ? 'selected' : ''}>Perspective</option>
-      <option value="orthographic" ${s.camera.mode === 'orthographic' ? 'selected' : ''}>Orthographic</option>
-    </select></label>
-    <label>FOV<input type="range" id="p-cam-fov" min="10" max="120" step="1" value="${s.camera.fov}"><span id="v-cam-fov">${s.camera.fov}° / ${fovToMM(s.camera.fov)}mm</span></label>
-    <label>Exposure<input type="range" id="p-cam-exposure" min="0.1" max="5" step="0.05" value="${s.camera.exposure}"><span id="v-cam-exposure">${s.camera.exposure.toFixed(2)}</span></label>
-    <label>Tone Map<select id="p-tonemap">
-      <option value="ACES" ${s.camera.toneMapping === 'ACES' ? 'selected' : ''}>ACES</option>
-      <option value="AgX" ${s.camera.toneMapping === 'AgX' ? 'selected' : ''}>AgX</option>
-      <option value="Neutral" ${s.camera.toneMapping === 'Neutral' ? 'selected' : ''}>Neutral</option>
-      <option value="None" ${s.camera.toneMapping === 'None' ? 'selected' : ''}>None</option>
-    </select></label>
-    <div class="bookmarks-section">
-      <div class="bookmarks-title">Bookmarks</div>
-      <div style="display:flex;gap:4px">
-        <input type="text" id="p-bookmark-name" placeholder="Name..." style="flex:1;min-width:0">
-        <button id="p-bookmark-save">Save</button>
-      </div>
-      <div id="bookmark-list"></div>
-      <button id="p-cam-reset" style="margin-top:6px;width:100%">Reset Camera</button>
-      <button id="p-cam-frame" style="margin-top:4px;width:100%">Fit Model to Frame</button>
-    </div>
-  </details>
+  <section class="tab-page" data-tab="scene">${scene}</section>
+  <section class="tab-page" data-tab="material">${material}</section>
+  <section class="tab-page" data-tab="camera">${camera}</section>
+  <section class="tab-page" data-tab="render">${render}</section>
 </div>`;
   }
 
-  private _bind(selector: string, event: string, fn: (value: string) => void): void {
-    const el = this._el.querySelector(selector) as HTMLInputElement | HTMLSelectElement | null;
-    el?.addEventListener(event, () => fn(el.value));
+  // ---------------------------------------------------------------- binding
+  private _readValue(el: HTMLInputElement | HTMLSelectElement, type: BindType): unknown {
+    if (type === 'bool') return (el as HTMLInputElement).checked;
+    if (type === 'number') return parseFloat(el.value);
+    if (type === 'auto') return /^-?\d+(\.\d+)?$/.test(el.value) ? parseFloat(el.value) : el.value;
+    return el.value;
   }
 
-  private _bindRange(
-    selector: string,
-    displaySelector: string,
-    fn: (value: number) => string
-  ): void {
-    const el = this._el.querySelector(selector) as HTMLInputElement | null;
-    const display = this._el.querySelector(displaySelector) as HTMLElement | null;
-    el?.addEventListener('input', () => {
-      const val = parseFloat(el.value);
-      const text = fn(val);
-      if (display) display.textContent = text;
-    });
+  private _commit(path: string, value: unknown): void {
+    if (typeof value === 'number' && !Number.isFinite(value)) return;
+    if (getPath(appState.settings, path) === value) return;
+    appState.update(s => setPath(s, path, value));
+    this._afterChange(path);
+  }
+
+  /** Side effects that aren't covered by appState subscribers. */
+  private _afterChange(path: string): void {
+    if (path === 'material.roughness' || path === 'material.metalness' || path === 'textures.viewportMaxSize') {
+      // Coalesce slider drags into one sync per frame
+      if (this._syncQueued) return;
+      this._syncQueued = true;
+      requestAnimationFrame(() => {
+        this._syncQueued = false;
+        if (this._sceneRoot) syncAllMaterials(this._sceneRoot, appState.settings.textures.viewportMaxSize);
+      });
+    }
   }
 
   private _bindAll(): void {
-    // Material selection change
-    this._el.querySelector('#p-mat-select')?.addEventListener('change', e => {
+    const root = this._el;
+
+    // Tabs (click + arrow keys)
+    root.querySelectorAll<HTMLElement>('.tab-btn').forEach(btn => {
+      btn.addEventListener('click', () => this.selectTab(btn.dataset.tab!));
+    });
+    root.querySelector('.panel-tabs')?.addEventListener('keydown', e => {
+      const ke = e as KeyboardEvent;
+      if (ke.key !== 'ArrowRight' && ke.key !== 'ArrowLeft') return;
+      const ids = TABS.map(t => t.id);
+      const cur = ids.indexOf(prefs.activeTab);
+      const next = ids[(cur + (ke.key === 'ArrowRight' ? 1 : ids.length - 1)) % ids.length];
+      this.selectTab(next);
+      (root.querySelector(`.tab-btn[data-tab="${next}"]`) as HTMLElement)?.focus();
+    });
+
+    // Remember collapsed sections
+    root.querySelectorAll<HTMLDetailsElement>('details.section').forEach(d => {
+      d.addEventListener('toggle', () => {
+        const set = new Set(prefs.closedSections);
+        if (d.open) set.delete(d.dataset.sec!); else set.add(d.dataset.sec!);
+        savePrefs({ closedSections: [...set] });
+      });
+    });
+
+    // Generic data-bind controls
+    root.querySelectorAll<HTMLInputElement | HTMLSelectElement>('[data-bind]').forEach(el => {
+      const path = el.dataset.bind!;
+      const type = (el.dataset.type ?? 'string') as BindType;
+      const isNumberBox = el instanceof HTMLInputElement && el.type === 'number';
+      const isLive = el instanceof HTMLInputElement && (el.type === 'range' || el.type === 'color');
+
+      el.addEventListener(isLive ? 'input' : 'change', () => {
+        let v = this._readValue(el, type);
+        if (isNumberBox && typeof v === 'number') {
+          const min = parseFloat((el as HTMLInputElement).min);
+          const max = parseFloat((el as HTMLInputElement).max);
+          if (!Number.isFinite(v)) { this._refresh(); return; }
+          if (Number.isFinite(min)) v = Math.max(min, v as number);
+          if (Number.isFinite(max)) v = Math.min(max, v as number);
+        }
+        this._commit(path, v);
+        this._refresh();
+      });
+
+      if (isNumberBox) {
+        el.addEventListener('keydown', e => {
+          if ((e as KeyboardEvent).key === 'Enter') (el as HTMLInputElement).blur();
+          if ((e as KeyboardEvent).key === 'Escape') { this._refresh(true); (el as HTMLInputElement).blur(); }
+        });
+        el.addEventListener('focus', () => (el as HTMLInputElement).select());
+      }
+      if (el instanceof HTMLInputElement && el.type === 'range') {
+        el.addEventListener('dblclick', () => this._resetPath(path));
+      }
+    });
+
+    // Segmented controls
+    root.querySelectorAll<HTMLElement>('[data-seg]').forEach(seg => {
+      const path = seg.dataset.seg!;
+      const type = (seg.dataset.type ?? 'string') as BindType;
+      seg.querySelectorAll<HTMLButtonElement>('button').forEach(b => {
+        b.addEventListener('click', () => {
+          this._commit(path, type === 'number' ? parseFloat(b.dataset.value!) : b.dataset.value);
+          this._refresh();
+        });
+      });
+    });
+
+    // Double-click a label to reset to default
+    root.querySelectorAll<HTMLElement>('[data-reset]').forEach(lbl => {
+      lbl.addEventListener('dblclick', () => this._resetPath(lbl.dataset.reset!));
+    });
+
+    // Material selection
+    root.querySelector('#p-mat-select')?.addEventListener('change', e => {
       const val = (e.target as HTMLSelectElement).value;
       this._textureSlotUI.setSelectedMaterial(val || null);
     });
-
-    // Pick from viewport button toggle
-    this._el.querySelector('#btn-pick-mat')?.addEventListener('click', () => {
+    root.querySelector('#btn-pick-mat')?.addEventListener('click', () => {
       this.setPickingMode(!this._isPickingMode);
       this._onPickModeToggle?.(this._isPickingMode);
     });
 
-    // Viewport texture cap dropdown
-    this._el.querySelector('#p-tex-viewport-cap')?.addEventListener('change', async e => {
-      const val = (e.target as HTMLSelectElement).value;
-      const cap = val === 'original' ? 'original' : (parseInt(val, 10) as 1024 | 2048 | 4096);
-      appState.update(s => {
-        s.textures.viewportMaxSize = cap;
-      });
-      if (this._sceneRoot) {
-        await syncAllMaterials(this._sceneRoot, cap);
-      }
+    // HDRI
+    const hdriInput = root.querySelector('#p-env-hdri') as HTMLInputElement;
+    root.querySelector('#btn-hdri')?.addEventListener('click', () => hdriInput.click());
+    hdriInput.addEventListener('change', () => {
+      const file = hdriInput.files?.[0];
+      if (!file) return;
+      const url = URL.createObjectURL(file);
+      appState.update(s => { s.environment.hdri = url; });
+      window.dispatchEvent(new CustomEvent('hdri-changed', { detail: { url, fileName: file.name } }));
+      const chip = root.querySelector('#hdri-name') as HTMLElement;
+      chip.textContent = file.name;
+      chip.title = file.name;
+      hdriInput.value = '';
     });
 
-    // Light
-    this._bind('#p-light-type', 'change', (v) => appState.update(s => { s.light.type = v as any; }));
-    this._bind('#p-light-color', 'input', (v) => appState.update(s => { s.light.color = v; }));
-    this._bindRange('#p-light-intensity', '#v-light-intensity', (v) => {
-      appState.update(s => { s.light.intensity = v; });
-      return v.toFixed(1);
-    });
-    this._bindRange('#p-light-azimuth', '#v-light-azimuth', (v) => {
-      appState.update(s => { s.light.azimuth = v; });
-      return `${v}°`;
-    });
-    this._bindRange('#p-light-elevation', '#v-light-elevation', (v) => {
-      appState.update(s => { s.light.elevation = v; });
-      return `${v}°`;
-    });
-    this._bindRange('#p-light-softness', '#v-light-softness', (v) => {
-      appState.update(s => { s.light.shadowSoftness = v; });
-      return v.toFixed(1);
-    });
-    this._el.querySelector('#p-ground-visible')?.addEventListener('change', (e) => {
-      appState.update(s => { s.light.groundVisible = (e.target as HTMLInputElement).checked; });
-    });
+    // Light direction dial
+    this._setupLightDial();
 
-    // Environment HDRI file
-    this._el.querySelector('#p-env-hdri')?.addEventListener('change', (e) => {
-      const file = (e.target as HTMLInputElement).files?.[0];
-      if (file) {
-        const url = URL.createObjectURL(file);
-        appState.update(s => { s.environment.hdri = url; });
-        window.dispatchEvent(new CustomEvent('hdri-changed', { detail: { url, fileName: file.name } }));
-      }
+    // Camera
+    root.querySelectorAll<HTMLElement>('[data-view]').forEach(b => {
+      b.addEventListener('click', () => this._onViewPreset?.(b.dataset.view as ViewPreset));
     });
-
-    this._bindRange('#p-env-intensity', '#v-env-intensity', (v) => {
-      appState.update(s => { s.environment.intensity = v; });
-      return v.toFixed(2);
-    });
-    this._bindRange('#p-env-rotation', '#v-env-rotation', (v) => {
-      appState.update(s => { s.environment.rotation = v; });
-      return `${v}°`;
-    });
-    this._el.querySelector('#p-env-bg')?.addEventListener('change', (e) => {
-      appState.update(s => { s.environment.showBackground = (e.target as HTMLInputElement).checked; });
-    });
-
-    // Material finish (only affects untextured materials)
-    this._bindRange('#p-mat-roughness', '#v-mat-roughness', (v) => {
-      appState.update(s => { s.material.roughness = v; });
-      if (this._sceneRoot) {
-        syncAllMaterials(this._sceneRoot, appState.settings.textures.viewportMaxSize);
-      }
-      return v.toFixed(2);
-    });
-    this._bindRange('#p-mat-metalness', '#v-mat-metalness', (v) => {
-      appState.update(s => { s.material.metalness = v; });
-      if (this._sceneRoot) {
-        syncAllMaterials(this._sceneRoot, appState.settings.textures.viewportMaxSize);
-      }
-      return v.toFixed(2);
-    });
-
-    // Quality
-    this._bind('#p-atlas-quality', 'change', (v) => appState.update(s => { s.quality.atlasQuality = v as any; }));
-    this._bind('#p-pixel-quality', 'change', (v) => appState.update(s => { s.quality.pixelQuality = parseInt(v) as any; }));
-    this._bind('#p-resolution', 'change', (v) => {
-      appState.update(s => { s.quality.resolution = v as any; });
-      const customRow = this._el.querySelector('#custom-res-row') as HTMLElement;
-      customRow.style.display = v === 'custom' ? 'block' : 'none';
-    });
-    this._bind('#p-aspect', 'change', (v) => appState.update(s => { s.quality.aspectRatio = v as any; }));
-    this._el.querySelector('#p-custom-w')?.addEventListener('change', (e) => {
-      appState.update(s => { s.quality.customWidth = parseInt((e.target as HTMLInputElement).value); });
-    });
-    this._el.querySelector('#p-custom-h')?.addEventListener('change', (e) => {
-      appState.update(s => { s.quality.customHeight = parseInt((e.target as HTMLInputElement).value); });
-    });
-    this._el.querySelector('#p-transparent-bg')?.addEventListener('change', (e) => {
-      appState.update(s => { s.quality.transparentBackground = (e.target as HTMLInputElement).checked; });
-    });
-    this._el.querySelector('#p-quality-ao')?.addEventListener('change', (e) => {
-      appState.update(s => { s.quality.ambientOcclusion = (e.target as HTMLInputElement).checked; });
-    });
-
-    this._bind('#p-cam-mode', 'change', (v) => appState.update(s => { s.camera.mode = v as any; }));
-    this._bindRange('#p-cam-fov', '#v-cam-fov', (v) => {
-      appState.update(s => { s.camera.fov = v; });
-      return `${v}° / ${fovToMM(v)}mm`;
-    });
-    this._bindRange('#p-cam-exposure', '#v-cam-exposure', (v) => {
-      appState.update(s => { s.camera.exposure = v; });
-      return v.toFixed(2);
-    });
-    this._bind('#p-tonemap', 'change', (v) => appState.update(s => { s.camera.toneMapping = v as any; }));
+    root.querySelector('#p-cam-reset')?.addEventListener('click', () => this._cameraManager?.reset());
+    root.querySelector('#p-cam-frame')?.addEventListener('click', () => this._onFrame?.());
 
     // Bookmarks
-    this._el.querySelector('#p-bookmark-save')?.addEventListener('click', () => {
-      const nameInput = this._el.querySelector('#p-bookmark-name') as HTMLInputElement;
-      const name = nameInput.value.trim();
-      if (!name || !this._cameraManager) return;
+    root.querySelector('#bookmark-form')?.addEventListener('submit', e => {
+      e.preventDefault();
+      const nameInput = root.querySelector('#p-bookmark-name') as HTMLInputElement;
+      const name = nameInput.value.trim() || `View ${(this._cameraManager?.bookmarks.length ?? 0) + 1}`;
+      if (!this._cameraManager) return;
       this._cameraManager.saveBookmark(name);
       this._refreshBookmarks();
       nameInput.value = '';
     });
 
-    this._el.querySelector('#p-cam-reset')?.addEventListener('click', () => {
-      this._cameraManager?.reset();
-    });
-    this._el.querySelector('#p-cam-frame')?.addEventListener('click', () => {
-      window.dispatchEvent(new CustomEvent('frame-model'));
-    });
+    // Render
+    root.querySelector('#panel-render-btn')?.addEventListener('click', () => this._onRender?.());
   }
 
-  private _refreshBookmarks(): void {
-    const list = this._el.querySelector('#bookmark-list')!;
-    const bookmarks = this._cameraManager?.bookmarks ?? [];
-    list.innerHTML = bookmarks.map(b => `
-      <div class="bookmark-item">
-        <span>${b.name}</span>
-        <button data-name="${b.name}" class="bm-recall">Go</button>
-        <button data-name="${b.name}" class="bm-delete">✕</button>
-      </div>
-    `).join('');
-    list.querySelectorAll('.bm-recall').forEach(btn => {
-      (btn as HTMLButtonElement).addEventListener('click', () => {
-        const name = (btn as HTMLButtonElement).dataset.name!;
-        this._cameraManager?.recallBookmark(name);
+  private _resetPath(path: string): void {
+    const def = getPath(DEFAULT_SETTINGS, path);
+    if (def === undefined) return;
+    this._commit(path, def);
+    this._refresh();
+  }
+
+  /** Pushes appState into every bound control. `force` also overwrites a focused number box. */
+  private _refresh(force = false): void {
+    const s = appState.settings;
+    const root = this._el;
+    const active = document.activeElement;
+
+    root.querySelectorAll<HTMLInputElement | HTMLSelectElement>('[data-bind]').forEach(el => {
+      const v = getPath(s, el.dataset.bind!);
+      if (el instanceof HTMLInputElement && el.type === 'checkbox') {
+        el.checked = !!v;
+        return;
+      }
+      if (el === active && el instanceof HTMLInputElement && el.type === 'number' && !force) return;
+      const str = String(v);
+      if (el.value !== str) el.value = str;
+      if (el instanceof HTMLInputElement && el.type === 'range') {
+        const min = parseFloat(el.min), max = parseFloat(el.max);
+        el.style.setProperty('--pct', `${((Number(v) - min) / (max - min)) * 100}%`);
+      }
+    });
+
+    root.querySelectorAll<HTMLElement>('[data-seg]').forEach(seg => {
+      const v = String(getPath(s, seg.dataset.seg!));
+      seg.querySelectorAll<HTMLButtonElement>('button').forEach(b => {
+        const on = b.dataset.value === v;
+        b.classList.toggle('active', on);
+        b.setAttribute('aria-checked', String(on));
       });
     });
-    list.querySelectorAll('.bm-delete').forEach(btn => {
-      (btn as HTMLButtonElement).addEventListener('click', () => {
-        const name = (btn as HTMLButtonElement).dataset.name!;
-        this._cameraManager?.deleteBookmark(name);
+
+    root.querySelectorAll<HTMLElement>('[data-hex]').forEach(h => {
+      h.textContent = String(getPath(s, h.dataset.hex!)).toUpperCase();
+    });
+
+    const custom = s.quality.resolution === 'custom' || s.quality.aspectRatio === 'custom';
+    root.querySelectorAll<HTMLElement>('[data-show-if="custom"]').forEach(el => { el.hidden = !custom; });
+
+    const fovMM = root.querySelector('#fov-mm');
+    if (fovMM) {
+      fovMM.textContent = s.camera.mode === 'perspective'
+        ? `≈ ${fovToMM(s.camera.fov)} mm lens (full-frame equivalent)`
+        : 'Field of view has no effect in orthographic mode.';
+    }
+
+    this._updateLightDial(s);
+    this._updateRenderSummary(s);
+  }
+
+  private _updateRenderSummary(s: RenderSettings): void {
+    const el = this._el.querySelector('#render-summary');
+    if (!el) return;
+    const { w, h } = getOutputSize(s);
+    const tiles = Math.ceil(w / Math.min(1024, w, h)) * Math.ceil(h / Math.min(1024, w, h));
+    const mp = (w * h) / 1e6;
+    el.innerHTML = `
+      <div class="summary-main">${w} × ${h}<span> px</span></div>
+      <div class="summary-sub">${mp.toFixed(1)} MP · ${s.quality.pixelQuality} sample${s.quality.pixelQuality > 1 ? 's' : ''} · ${tiles} tile${tiles > 1 ? 's' : ''}${s.quality.transparentBackground ? ' · alpha' : ''}</div>`;
+  }
+
+  // ---------------------------------------------------------------- light dial
+  /** A top-down disc: angle = azimuth, distance from the rim = elevation (center = overhead). */
+  private _setupLightDial(): void {
+    const dial = this._el.querySelector('#light-dial') as HTMLElement | null;
+    if (!dial) return;
+    const apply = (e: PointerEvent) => {
+      const r = dial.getBoundingClientRect();
+      const dx = e.clientX - (r.left + r.width / 2);
+      const dy = e.clientY - (r.top + r.height / 2);
+      const radius = r.width / 2;
+      const dist = Math.min(1, Math.hypot(dx, dy) / radius);
+      let az = (Math.atan2(dx, -dy) * 180) / Math.PI;
+      if (az < 0) az += 360;
+      const el = Math.max(5, Math.round(90 - dist * 85));
+      appState.update(s => {
+        s.light.azimuth = Math.round(az);
+        s.light.elevation = el;
+      });
+    };
+    dial.addEventListener('pointerdown', e => {
+      dial.setPointerCapture(e.pointerId);
+      dial.classList.add('dragging');
+      apply(e);
+    });
+    dial.addEventListener('pointermove', e => {
+      if (dial.hasPointerCapture(e.pointerId)) apply(e);
+    });
+    const end = (e: PointerEvent) => {
+      if (dial.hasPointerCapture(e.pointerId)) dial.releasePointerCapture(e.pointerId);
+      dial.classList.remove('dragging');
+    };
+    dial.addEventListener('pointerup', end);
+    dial.addEventListener('pointercancel', end);
+  }
+
+  private _updateLightDial(s: RenderSettings): void {
+    const dot = this._el.querySelector('.light-dial-dot') as HTMLElement | null;
+    if (!dot) return;
+    const dist = (90 - s.light.elevation) / 85; // 0 = overhead, 1 = horizon
+    const a = (s.light.azimuth * Math.PI) / 180;
+    dot.style.left = `${50 + Math.sin(a) * dist * 50}%`;
+    dot.style.top = `${50 - Math.cos(a) * dist * 50}%`;
+    dot.style.background = s.light.color;
+    const az = this._el.querySelector('#dial-az');
+    const el = this._el.querySelector('#dial-el');
+    if (az) az.textContent = `Az ${Math.round(s.light.azimuth)}°`;
+    if (el) el.textContent = `El ${Math.round(s.light.elevation)}°`;
+  }
+
+  /** Filled-track styling for sliders rendered by TextureSlotUI (not data-bound). */
+  private _setupRangeFill(mount: HTMLElement): void {
+    const paint = (el: HTMLInputElement) => {
+      const min = parseFloat(el.min || '0'), max = parseFloat(el.max || '100');
+      el.style.setProperty('--pct', `${((parseFloat(el.value) - min) / (max - min)) * 100}%`);
+    };
+    const paintAll = () => mount.querySelectorAll<HTMLInputElement>('input[type="range"]').forEach(paint);
+    mount.addEventListener('input', e => {
+      if (e.target instanceof HTMLInputElement && e.target.type === 'range') paint(e.target);
+    });
+    new MutationObserver(paintAll).observe(mount, { childList: true, subtree: true });
+    paintAll();
+  }
+
+  // ---------------------------------------------------------------- resizer
+  private _setupResizer(): void {
+    const handle = this._el.querySelector('.panel-resizer') as HTMLElement;
+    const setWidth = (w: number) => {
+      const clamped = Math.round(Math.min(560, Math.max(260, w)));
+      document.documentElement.style.setProperty('--panel-width', `${clamped}px`);
+      return clamped;
+    };
+    setWidth(prefs.panelWidth);
+
+    handle.addEventListener('pointerdown', e => {
+      handle.setPointerCapture(e.pointerId);
+      document.body.classList.add('resizing');
+    });
+    handle.addEventListener('pointermove', e => {
+      if (!handle.hasPointerCapture(e.pointerId)) return;
+      setWidth(window.innerWidth - e.clientX);
+    });
+    handle.addEventListener('pointerup', e => {
+      handle.releasePointerCapture(e.pointerId);
+      document.body.classList.remove('resizing');
+      savePrefs({ panelWidth: setWidth(window.innerWidth - e.clientX) });
+    });
+    handle.addEventListener('dblclick', () => savePrefs({ panelWidth: setWidth(320) }));
+  }
+
+  // ---------------------------------------------------------------- bookmarks
+  private _refreshBookmarks(): void {
+    const list = this._el.querySelector('#bookmark-list');
+    if (!list) return;
+    const bookmarks = this._cameraManager?.bookmarks ?? [];
+    if (bookmarks.length === 0) {
+      list.innerHTML = `<p class="hint">Save camera angles to return to them later.</p>`;
+      return;
+    }
+    list.innerHTML = bookmarks.map(b => `
+      <div class="bookmark-item">
+        <button class="bookmark-go" data-name="${escapeHtml(b.name)}" title="Go to this view">
+          ${icon('eye', 14)}<span>${escapeHtml(b.name)}</span>
+          <small>${b.mode === 'orthographic' ? 'Ortho' : `${fovToMM(b.fov)}mm`}</small>
+        </button>
+        <button class="btn btn-icon btn-ghost bm-delete" data-name="${escapeHtml(b.name)}" title="Delete bookmark">${icon('close', 13)}</button>
+      </div>`).join('');
+    list.querySelectorAll<HTMLButtonElement>('.bookmark-go').forEach(btn => {
+      btn.addEventListener('click', () => this._cameraManager?.recallBookmark(btn.dataset.name!));
+    });
+    list.querySelectorAll<HTMLButtonElement>('.bm-delete').forEach(btn => {
+      btn.addEventListener('click', () => {
+        this._cameraManager?.deleteBookmark(btn.dataset.name!);
         this._refreshBookmarks();
       });
     });
   }
-
-  get element(): HTMLElement { return this._el; }
 }

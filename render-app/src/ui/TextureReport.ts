@@ -1,5 +1,6 @@
 import { TextureReportData, textureResolver } from '../textures/TextureResolver';
 import { formatBytes } from '../textures/TextureProcessing';
+import { escapeHtml } from './escape';
 
 export interface TextureReportCallbacks {
   onLocateFiles: () => void;
@@ -49,12 +50,12 @@ export class TextureReport {
 
     const missingListHtml =
       missingFiles.length > 0
-        ? `<div class="missing-list-tag" title="${missingFiles.join(', ')}">Missing: ${missingFiles.slice(0, 3).join(', ')}${missingFiles.length > 3 ? ` +${missingFiles.length - 3} more` : ''}</div>`
+        ? `<div class="missing-list-tag" title="${escapeHtml(missingFiles.join(', '))}">Missing: ${missingFiles.slice(0, 3).map(escapeHtml).join(', ')}${missingFiles.length > 3 ? ` +${missingFiles.length - 3} more` : ''}</div>`
         : '';
 
     const unsupportedHtml =
       unsupportedFiles.length > 0
-        ? `<div class="unsupported-tag">Unsupported format: ${unsupportedFiles.join(', ')}</div>`
+        ? `<div class="unsupported-tag">Unsupported format: ${unsupportedFiles.map(escapeHtml).join(', ')}</div>`
         : '';
 
     this._el.innerHTML = `
@@ -87,3 +88,4 @@ export class TextureReport {
     });
   }
 }
+

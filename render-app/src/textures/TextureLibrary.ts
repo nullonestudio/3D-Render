@@ -20,6 +20,8 @@ const UNSUPPORTED_EXTENSIONS = ['.tif', '.tiff', '.psd', '.dds', '.ktx2'];
 export class TextureLibrary {
   private static _instance: TextureLibrary;
   private _cache: Map<string, DecodedTextureInfo> = new Map();
+  // In-flight decodes, so two materials asking for the same map don't decode it twice
+  private _pending: Map<string, Promise<DecodedTextureInfo>> = new Map();
   private _fileRegistry: Map<string, File> = new Map();
   private _tgaLoader: TGALoader = new TGALoader();
   private _renderer: THREE.WebGLRenderer | null = null;
@@ -62,7 +64,29 @@ export class TextureLibrary {
       cached.refCount++;
       return cached;
     }
+    const pending = this._pending.get(cacheKey);
+    if (pending) {
+      const info = await pending;
+      info.refCount++;
+      return info;
+    }
 
+    const promise = this._decode(cacheKey, fileId, colorSpace, invert, maxSize);
+    this._pending.set(cacheKey, promise);
+    try {
+      return await promise;
+    } finally {
+      this._pending.delete(cacheKey);
+    }
+  }
+
+  private async _decode(
+    cacheKey: string,
+    fileId: string,
+    colorSpace: THREE.ColorSpace,
+    invert: boolean,
+    maxSize: number | 'original'
+  ): Promise<DecodedTextureInfo> {
     const file = this._fileRegistry.get(fileId);
     if (!file) {
       throw new Error(`File ID "${fileId}" not registered in TextureLibrary.`);
@@ -189,6 +213,29 @@ export class TextureLibrary {
     if (info.refCount <= 0) {
       info.texture.dispose();
       this._cache.delete(cacheKey);
+    }
+  }
+
+  /**
+   * Frees every cached texture decoded at the given size cap (e.g. the full-resolution
+   * copies made for an offline render), except ones still bound to `keepIn`'s materials.
+   * Without this, every offline render left a full-res copy of each map in VRAM.
+   */
+  purgeSize(maxSize: number | 'original', keepIn?: THREE.Object3D): void {
+    const inUse = new Set<THREE.Texture>();
+    keepIn?.traverse(obj => {
+      const mesh = obj as THREE.Mesh;
+      if (!mesh.isMesh) return;
+      const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+      for (const m of mats) {
+        for (const v of Object.values(m)) if (v instanceof THREE.Texture) inUse.add(v);
+      }
+    });
+    for (const [key, info] of this._cache) {
+      if (info.maxSize === maxSize && !inUse.has(info.texture)) {
+        info.texture.dispose();
+        this._cache.delete(key);
+      }
     }
   }
 

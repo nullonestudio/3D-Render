@@ -52,14 +52,13 @@ export function classifyTextureFileName(
   const base = dotIndex > 0 ? fileName.substring(0, dotIndex) : fileName;
   const lowerBase = base.toLowerCase();
 
-  // Check material name hints
+  // Material name hint: the longest (most specific) matching name wins, so
+  // "Body_Paint_BaseColor" maps to "Body_Paint" rather than "Body".
   let materialNameHint: string | undefined;
   for (const matName of knownMaterialNames) {
     if (!matName) continue;
-    const lowerMat = matName.toLowerCase();
-    if (lowerBase.includes(lowerMat)) {
+    if (lowerBase.includes(matName.toLowerCase()) && (!materialNameHint || matName.length > materialNameHint.length)) {
       materialNameHint = matName;
-      break;
     }
   }
 
@@ -67,12 +66,18 @@ export function classifyTextureFileName(
   const rawTokens = lowerBase.split(/[_.\-\s]+/);
   const tokens = rawTokens.filter(t => t.length > 0);
 
-  // Check for normal map DirectX vs OpenGL
+  // Normal map convention (DirectX = green flipped). Matched as whole tokens or as a suffix
+  // glued to a normal token ("NormalDX", "nor_gl"), never as a substring of a word:
+  // "Glass" or "Jungle" previously counted as OpenGL markers.
   let flipNormalY: boolean | undefined;
-  if (lowerBase.includes('dx') || lowerBase.includes('directx')) {
-    flipNormalY = true;
-  } else if (lowerBase.includes('gl') || lowerBase.includes('opengl')) {
-    flipNormalY = false;
+  const conventionOf = (t: string): boolean | undefined => {
+    if (t === 'dx' || t === 'directx' || /^(normal|norm|nrm|nor|n)(dx|directx)$/.test(t)) return true;
+    if (t === 'gl' || t === 'ogl' || t === 'opengl' || /^(normal|norm|nrm|nor|n)(gl|ogl|opengl)$/.test(t)) return false;
+    return undefined;
+  };
+  for (const t of tokens) {
+    const c = conventionOf(t);
+    if (c !== undefined) { flipNormalY = c; break; }
   }
 
   // Collect candidate matches
@@ -138,3 +143,4 @@ export function classifyTextureFileName(
     matchedToken: candidates[0].token,
   };
 }
+

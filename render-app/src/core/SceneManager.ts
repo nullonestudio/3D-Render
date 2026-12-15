@@ -9,6 +9,8 @@ export class SceneManager {
   private _mainLight: THREE.DirectionalLight | THREE.PointLight | THREE.SpotLight;
   private _hemiLight: THREE.HemisphereLight;
   private _currentBox: THREE.Box3 | null = null;
+  private _lastRoughness = appState.settings.material.roughness;
+  private _lastMetalness = appState.settings.material.metalness;
 
   constructor() {
     this.scene = new THREE.Scene();
@@ -114,16 +116,24 @@ export class SceneManager {
     }
   }
 
+  /**
+   * Global Surface sliders. Previously this ran on EVERY settings change (moving the light,
+   * exposure, ...), overwrote map-controlled materials and set needsUpdate, which recompiled
+   * every shader per slider tick. Now: only when the sliders change, only untextured channels,
+   * and roughness/metalness are uniforms so no recompile is needed.
+   */
   private _updateMaterials(): void {
     const { roughness, metalness } = appState.settings.material;
+    if (roughness === this._lastRoughness && metalness === this._lastMetalness) return;
+    this._lastRoughness = roughness;
+    this._lastMetalness = metalness;
     this.modelRoot.traverse((child) => {
       if (child instanceof THREE.Mesh) {
         const mats = Array.isArray(child.material) ? child.material : [child.material];
         mats.forEach((m) => {
           if (m instanceof THREE.MeshStandardMaterial) {
-            m.roughness = roughness;
-            m.metalness = metalness;
-            m.needsUpdate = true;
+            if (!m.roughnessMap) m.roughness = roughness;
+            if (!m.metalnessMap) m.metalness = metalness;
           }
         });
       }
