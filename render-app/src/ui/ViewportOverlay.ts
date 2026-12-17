@@ -9,6 +9,7 @@ const SHADING: { id: ShadingMode; label: string; key: string; title: string }[] 
   { id: 'clay', label: 'Clay', key: '5', title: 'Clay: neutral material, shows form & lighting (5)' },
   { id: 'lit', label: 'Lit', key: '6', title: 'Lit with materials & textures (6)' },
   { id: 'uv', label: 'UV', key: '7', title: 'UV checker: spot stretching & seams (7)' },
+  { id: 'path', label: 'Render', key: '8', title: 'Live path tracing: what the final render will look like (8)' },
 ];
 
 export interface ViewportStats {
@@ -17,6 +18,8 @@ export interface ViewportStats {
   drawCalls: number;
   textures: number;
   outputLabel: string;
+  /** Path tracing progress, in place of triangle counts. */
+  trace?: string;
 }
 
 const SHORTCUTS: [string, [string, string][]][] = [
@@ -26,7 +29,7 @@ const SHORTCUTS: [string, [string, string][]][] = [
     ['Zoom', 'Wheel'],
     ['Frame model', 'F'],
     ['Front / Right / Top / 3⁄4 view', 'Numpad 1 / 3 / 7 / 0'],
-    ['Wire / Clay / Lit / UV shading', '4 / 5 / 6 / 7'],
+    ['Wire / Clay / Lit / UV / Render', '4 / 5 / 6 / 7 / 8'],
     ['Click an axis label (bottom-left)', 'Snap to that view'],
   ]],
   ['Transform', [
@@ -35,10 +38,19 @@ const SHORTCUTS: [string, [string, string][]][] = [
     ['Snap while dragging', 'Hold Ctrl'],
     ['Undo / Redo', 'Ctrl Z / Ctrl Shift Z'],
   ]],
+  ['Material graph', [
+    ['Add a node', 'Right-click / Tab'],
+    ['Pan', 'Middle drag / Space + drag'],
+    ['Duplicate / Copy / Paste', 'Ctrl D / Ctrl C / Ctrl V'],
+    ['Delete selected', 'Del'],
+    ['Disconnect a wire', 'Alt + click pin'],
+    ['Frame graph', 'F'],
+  ]],
   ['App', [
     ['Import model + textures', 'Ctrl O'],
     ['Render image', 'Ctrl Enter'],
     ['Toggle properties panel', 'N'],
+    ['Toggle material graph', 'G'],
     ['Panel tabs', '1 – 4 with Alt'],
     ['Cancel pick / close dialog', 'Esc'],
     ['Reset a slider', 'Double-click it'],
@@ -122,7 +134,8 @@ export class ViewportOverlay {
       if (e.target === this._help || (e.target as HTMLElement).closest('[data-close]')) this.hideHelp();
     });
 
-    this.setShading(prefs.shading, false);
+    // Live path tracing is heavy, so it is never the mode the app starts in
+    this.setShading(prefs.shading === 'path' ? 'lit' : prefs.shading, false);
     this.setSafeFrame(prefs.showSafeFrame, false);
     this.setStatsVisible(prefs.showStats);
   }
@@ -157,9 +170,10 @@ export class ViewportOverlay {
     const tri = s.triangles >= 1e6 ? `${(s.triangles / 1e6).toFixed(2)}M` : s.triangles >= 1e3 ? `${(s.triangles / 1e3).toFixed(1)}K` : String(s.triangles);
     this._stats.innerHTML = `
       <span class="${s.fps < 30 ? 'warn' : ''}"><b>${Math.round(s.fps)}</b> fps</span>
+      ${s.trace ? `<span>${s.trace}</span>` : `
       <span><b>${tri}</b> tris</span>
       <span><b>${s.drawCalls}</b> draws</span>
-      <span><b>${s.textures}</b> tex</span>
+      <span><b>${s.textures}</b> tex</span>`}
       <span class="out">${s.outputLabel}</span>`;
   }
 

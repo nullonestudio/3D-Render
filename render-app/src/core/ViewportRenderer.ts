@@ -9,6 +9,7 @@ export class ViewportRenderer {
   private _animFrameId: number | null = null;
   private _paused = false;
   private _contextLost = false;
+  private _sizeLocked = false;
   private _lostListeners = new Set<() => void>();
   private _restoredListeners = new Set<() => void>();
 
@@ -70,6 +71,7 @@ export class ViewportRenderer {
   }
 
   private _resize(): void {
+    if (this._sizeLocked) return; // a final render owns the canvas; catch up when it ends
     const w = this._container.clientWidth;
     const h = this._container.clientHeight;
     this.renderer.setSize(w, h, false);
@@ -79,6 +81,8 @@ export class ViewportRenderer {
 
   startLoop(renderFn: () => void): void {
     this.stopLoop();
+    this._sizeLocked = false;
+    this._resize();
     const loop = () => {
       this._animFrameId = requestAnimationFrame(loop);
       if (!this._paused && !this._contextLost) renderFn();
@@ -91,6 +95,12 @@ export class ViewportRenderer {
       cancelAnimationFrame(this._animFrameId);
       this._animFrameId = null;
     }
+  }
+
+  /** Stops drawing and leaves the canvas to an offline render until startLoop(). */
+  suspend(): void {
+    this.stopLoop();
+    this._sizeLocked = true;
   }
 
   get contextLost(): boolean {

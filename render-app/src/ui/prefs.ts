@@ -6,7 +6,8 @@ export interface UIPrefs {
   panelCollapsed: boolean;
   activeTab: string;
   closedSections: string[];
-  shading: 'lit' | 'clay' | 'wire' | 'uv';
+  shading: 'lit' | 'clay' | 'wire' | 'uv' | 'path';
+  graphHeight: number;
   showSafeFrame: boolean;
   showStats: boolean;
 }
@@ -17,6 +18,7 @@ const DEFAULTS: UIPrefs = {
   activeTab: 'scene',
   closedSections: [],
   shading: 'lit',
+  graphHeight: 360,
   showSafeFrame: true,
   showStats: true,
 };

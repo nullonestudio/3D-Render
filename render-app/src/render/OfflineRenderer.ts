@@ -3,8 +3,10 @@ import { TileStitcher } from './TileStitcher';
 import { exportPNG } from './Exporter';
 import { appState } from '../app/state';
 import { syncAllMaterials } from '../textures/TextureSlots';
+import { graphBaker } from '../graph/GraphBaker';
 import { textureLibrary } from '../textures/TextureLibrary';
-import { getFrameFitScale, getOutputSize, MAX_OUTPUT_DIM } from './output';
+import { getOutputSize, MAX_OUTPUT_DIM } from './output';
+import { createRenderCamera } from './renderCamera';
 import { SampleAccumulator } from './SampleAccumulator';
 
 export type RenderProgress = (tile: number, total: number, pct: number) => void;
@@ -91,30 +93,7 @@ export class OfflineRenderer {
         renderer.setClearColor(0x000000, 0);
       }
 
-      // Render camera matching the output aspect AND the viewport's render frame.
-      // The frame is the output aspect fitted inside the viewport. When the viewport is
-      // narrower than the output the frame is width-limited, so the render must show less
-      // vertically than the viewport does; it used to keep the full viewport height and came
-      // out wider than the framed shot.
-      const aspect = fullW / fullH;
-      const renderCam = camera.clone() as THREE.PerspectiveCamera | THREE.OrthographicCamera;
-      const viewAspect = renderCam instanceof THREE.PerspectiveCamera
-        ? renderCam.aspect
-        : (renderCam.right - renderCam.left) / Math.max(1e-6, renderCam.top - renderCam.bottom);
-      const frameFit = getFrameFitScale(viewAspect, aspect);
-      if (renderCam instanceof THREE.PerspectiveCamera) {
-        renderCam.aspect = aspect;
-        renderCam.zoom = renderCam.zoom / frameFit;
-      } else {
-        const halfH = ((renderCam.top - renderCam.bottom) / 2) * frameFit;
-        const cy = (renderCam.top + renderCam.bottom) / 2;
-        const cx = (renderCam.left + renderCam.right) / 2;
-        renderCam.top = cy + halfH;
-        renderCam.bottom = cy - halfH;
-        renderCam.left = cx - halfH * aspect;
-        renderCam.right = cx + halfH * aspect;
-      }
-      renderCam.updateProjectionMatrix();
+      const renderCam = createRenderCamera(camera, fullW / fullH);
 
       const TILE = Math.min(1024, fullW, fullH);
       const tilesX = Math.ceil(fullW / TILE);
@@ -210,7 +189,10 @@ export class OfflineRenderer {
       try {
         const viewportCap = appState.settings.textures.viewportMaxSize;
         await syncAllMaterials(scene, viewportCap);
-        if (viewportCap !== 'original') textureLibrary.purgeSize('original', scene);
+        if (viewportCap !== 'original') {
+          textureLibrary.purgeSize('original', scene);
+          graphBaker.releaseMatching(id => id.endsWith('|final'));
+        }
       } catch { /* ignore */ }
     }
 

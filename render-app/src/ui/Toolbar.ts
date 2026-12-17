@@ -16,6 +16,7 @@ export class Toolbar {
   private _onHelp?: () => void;
   private _onTogglePanel?: () => void;
   private _onOutputClick?: () => void;
+  private _onToggleGraph?: () => void;
   private _fileInput: HTMLInputElement;
   private _folderInput: HTMLInputElement;
   private _texturesInput: HTMLInputElement;
@@ -62,6 +63,7 @@ export class Toolbar {
 
       <span class="flex-spacer"></span>
 
+      <button id="btn-graph" class="tb-btn" aria-pressed="false" title="Material graph editor (G)">${icon('nodes')}<span class="lbl">Graph</span></button>
       <button id="btn-output" class="output-chip" title="Output settings"></button>
       <button id="btn-help" class="tb-btn icon-only" title="Keyboard shortcuts (?)">${icon('help')}</button>
       <button id="btn-panel" class="tb-btn icon-only" title="Toggle properties panel (N)">${icon('panel')}</button>
@@ -135,6 +137,7 @@ export class Toolbar {
     this._spaceToggle.addEventListener('click', () => this.toggleSpace());
     q('#btn-frame').addEventListener('click', () => this._onFrame?.());
 
+    q('#btn-graph').addEventListener('click', () => this._onToggleGraph?.());
     q('#btn-output').addEventListener('click', () => this._onOutputClick?.());
     q('#btn-help').addEventListener('click', () => this._onHelp?.());
     q('#btn-panel').addEventListener('click', () => this._onTogglePanel?.());
@@ -189,6 +192,13 @@ export class Toolbar {
     (this._el.querySelector('#btn-output') as HTMLElement).innerHTML = `${icon('frame', 14)}<span>${escapeHtml(text)}</span>`;
   }
 
+  setGraphOpen(open: boolean): void {
+    const b = this._el.querySelector('#btn-graph') as HTMLElement;
+    b.classList.toggle('active', open);
+    b.setAttribute('aria-pressed', String(open));
+  }
+
+  onToggleGraph(fn: () => void): void { this._onToggleGraph = fn; }
   onImportFiles(fn: (files: File[]) => void): void { this._onImportFiles = fn; }
   onImportFolder(fn: (files: File[]) => void): void { this._onImportFolder = fn; }
   onAddTextures(fn: (files: File[]) => void): void { this._onAddTextures = fn; }

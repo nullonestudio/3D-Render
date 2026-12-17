@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { MaterialTextureState, SlotName, TextureRef } from '../types/settings';
 import { textureLibrary } from './TextureLibrary';
 import { appState } from '../app/state';
+import { applyGraph, effectiveAlpha, restoreBase, usesGraph } from '../graph/applyGraph';
 
 export const SLOT_COLOR_SPACES: Record<SlotName, THREE.ColorSpace> = {
   baseColor: THREE.SRGBColorSpace,
@@ -61,6 +62,9 @@ function shaderSignature(m: THREE.MeshStandardMaterial): string {
     !!m.map, !!m.normalMap, !!m.roughnessMap, !!m.metalnessMap, !!m.aoMap,
     !!m.emissiveMap, !!m.alphaMap, !!m.bumpMap, m.aoMap?.channel ?? 0,
     m.transparent, m.alphaTest > 0, m.depthWrite,
+    ...(m instanceof THREE.MeshPhysicalMaterial
+      ? [!!m.clearcoatMap, !!m.clearcoatRoughnessMap, !!m.transmissionMap, m.clearcoat > 0, m.transmission > 0, m.sheen > 0]
+      : []),
   ].join('|');
 }
 
@@ -93,6 +97,14 @@ export async function applyTextureStateToMaterial(
   const globals = appState.settings.material;
   const activeTextures: THREE.Texture[] = [];
   const name = material.name;
+
+  if (usesGraph(state) && material instanceof THREE.MeshPhysicalMaterial) {
+    await applyGraph(material, state, native as Record<string, THREE.Texture>, maxSize);
+    applyAlphaMode(material, state);
+    if (shaderSignature(material) !== before) material.needsUpdate = true;
+    return;
+  }
+  restoreBase(material); // a graph was switched off: bring back the imported colors
 
   // Load everything in parallel (was sequential: one decode at a time).
   const [orm, ao, rough, metal, base, normal, emissive, opacity, height] = await Promise.all([
@@ -148,9 +160,12 @@ export async function applyTextureStateToMaterial(
 
   // 4. Emissive
   material.emissiveMap = emissive ?? native.emissiveMap ?? null;
+  const ownEmissive: THREE.Color = (material.userData.ownEmissive ??= material.emissive.clone());
   if (emissive) {
     activeTextures.push(emissive);
     material.emissive.setHex(0xffffff);
+  } else {
+    material.emissive.copy(ownEmissive); // texture removed: stop glowing white
   }
   material.emissiveIntensity = state.emissiveIntensity;
 
@@ -178,24 +193,19 @@ export async function applyTextureStateToMaterial(
   }
 
   // 8. Alpha modes
-  if (state.alphaMode === 'cutout') {
-    material.transparent = false;
-    material.alphaTest = state.alphaCutoff;
-    material.depthWrite = true;
-  } else if (state.alphaMode === 'blend') {
-    material.transparent = true;
-    material.alphaTest = 0;
-    material.depthWrite = false;
-  } else {
-    material.transparent = false;
-    material.alphaTest = 0;
-    material.depthWrite = true;
-  }
+  applyAlphaMode(material, state);
 
   // Recompiling shaders on every slider tick was the main viewport stutter.
   if (shaderSignature(material) !== before) {
     material.needsUpdate = true;
   }
+}
+
+function applyAlphaMode(material: THREE.MeshStandardMaterial, state: MaterialTextureState): void {
+  const { mode, cutoff } = effectiveAlpha(state);
+  material.transparent = mode === 'blend';
+  material.alphaTest = mode === 'cutout' ? cutoff : 0;
+  material.depthWrite = mode !== 'blend';
 }
 
 /**
@@ -238,19 +248,20 @@ export async function syncAllMaterials(
     const mat = Array.isArray(mesh.material) ? mesh.material[0] : mesh.material;
     const prev = mesh.customDepthMaterial;
     const state = mat instanceof THREE.MeshStandardMaterial ? byMaterial[mat.name] : undefined;
+    const alpha = state && effectiveAlpha(state);
 
-    if (state?.alphaMode === 'cutout' && mat instanceof THREE.MeshStandardMaterial && (mat.map || mat.alphaMap)) {
+    if (alpha?.mode === 'cutout' && mat instanceof THREE.MeshStandardMaterial && (mat.map || mat.alphaMap)) {
       if (prev instanceof THREE.MeshDepthMaterial) {
         prev.map = mat.map;
         prev.alphaMap = mat.alphaMap;
-        prev.alphaTest = state.alphaCutoff;
+        prev.alphaTest = alpha.cutoff;
         prev.needsUpdate = true;
       } else {
         mesh.customDepthMaterial = new THREE.MeshDepthMaterial({
           depthPacking: THREE.RGBADepthPacking,
           map: mat.map,
           alphaMap: mat.alphaMap,
-          alphaTest: state.alphaCutoff,
+          alphaTest: alpha.cutoff,
         });
       }
     } else if (prev) {

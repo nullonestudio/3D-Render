@@ -12,7 +12,7 @@ That means reaching parity with **Arnold's** feature set (path tracing, aiStanda
 - A three.js WebGL rasterizer with IBL from an HDRI, one directional light, and VSM soft shadows.
 - FBX import with texture resolution, PBR slots, packed ORM and color-space handling.
 - Offline renders are tiled (up to 16K) with jittered supersampling, plus light-position jitter to fake soft shadows.
-- This is **not** a physically based renderer yet. There is no global illumination, no real area lights, and no refraction or caustics. The "offline render" is a supersampled rasterizer.
+- **Since 2026-12-17:** a progressive path tracer (global illumination, refraction, depth of field, denoiser) for final renders and live in the viewport, plus a node-based material editor. The rasterizer remains as the fast engine.
 
 ---
 
@@ -43,10 +43,10 @@ Without this phase, everything later gets harder.
 
 ## Phase 2: Material system, matching aiStandardSurface (4–6 weeks)
 
-- Switch all materials to `MeshPhysicalMaterial`, which adds clearcoat, transmission/IOR, thickness, sheen, iridescence, anisotropy and specular tint.
+- ✅ **Done 2026-12-17.** Switch all materials to `MeshPhysicalMaterial`, which adds clearcoat, transmission/IOR, thickness, sheen, iridescence, anisotropy and specular tint.
 - Model the material UI on **OpenPBR Surface** (the successor of Autodesk Standard Surface, which is what Arnold's aiStandardSurface uses). One material model will then map cleanly to both the rasterizer and the path tracer.
-- **Material library and presets**: metal, glass, plastic, car paint, skin and fabric, with thumbnails.
-- **Node editor** (later): build it with three's **TSL** (Three Shading Language). TSL compiles to both WebGL and WebGPU.
+- ✅ **First version 2026-12-17** (12 presets, no thumbnails yet). **Material library and presets**: metal, glass, plastic, car paint, skin and fabric, with thumbnails.
+- ✅ **Done 2026-12-17**, as graphs baked to textures (see D-022) so the path tracer can use them. **Node editor**. Original idea, still an option once on WebGPU: build it with three's **TSL** (Three Shading Language). TSL compiles to both WebGL and WebGPU.
 - **MaterialX import**, for studio pipeline compatibility.
 - Fix the known limitation that a texture shared by two materials also shares its tiling/offset (see Known Issues).
 
@@ -62,7 +62,7 @@ Without this phase, everything later gets harder.
 
 This is the step that makes it a real renderer.
 
-**Step A: integrate, don't invent (2–3 weeks).**
+**Step A: integrate, don't invent.** ✅ **Done 2026-12-17**, with our own noise-aware denoiser instead of OIDN. Still open: area/spot lights, comparison against Cycles references, shadow catcher.
 Add [`three-gpu-pathtracer`](https://github.com/gkjohnson/three-gpu-pathtracer), which is built on `three-mesh-bvh`, as a new **"Ultra / Path Traced"** render mode. It already supports:
 - unbiased progressive path tracing, multiple importance sampling (MIS) and next-event estimation
 - physical materials (transmission, clearcoat, sheen), area and spot lights, and HDRI importance sampling

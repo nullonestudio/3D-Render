@@ -1,3 +1,5 @@
+import type { MaterialGraph } from '../graph/types';
+
 export type LightType = 'directional' | 'point' | 'spot';
 export type AtlasQuality = 'low' | 'medium' | 'high' | 'ultra';
 export type PixelQuality = 1 | 4 | 16 | 64;
@@ -41,6 +43,9 @@ export interface MaterialTextureState {
   metalnessMultiplier: number;
   alphaMode: 'opaque' | 'cutout' | 'blend';
   alphaCutoff: number;
+  /** Node graph. When present and enabled it drives the whole material instead of the slots above. */
+  graph?: MaterialGraph;
+  graphEnabled?: boolean;
 }
 
 export function createDefaultMaterialState(): MaterialTextureState {
@@ -97,6 +102,20 @@ export interface RenderSettings {
     ambientOcclusion: boolean;
     aoIntensity: number;
   };
+  pathTracer: {
+    /** 'path' = physically based path tracing, 'raster' = fast real-time renderer. */
+    engine: 'path' | 'raster';
+    samples: number;
+    bounces: number;
+    transmissiveBounces: number;
+    /** Blurs sharp reflections seen through rough ones; removes bright speckles. */
+    filterGlossy: number;
+    denoise: number;
+    textureSize: 1024 | 2048 | 4096;
+    previewSamples: number;
+    floorColor: string;
+    floorRoughness: number;
+  };
   camera: {
     mode: CameraMode;
     fov: number;
@@ -104,6 +123,10 @@ export interface RenderSettings {
     far: number;
     exposure: number;
     toneMapping: ToneMapping;
+    depthOfField: boolean;
+    fStop: number;
+    autoFocus: boolean;
+    focusDistance: number;
   };
 }
 
@@ -142,6 +165,18 @@ export const DEFAULT_SETTINGS: RenderSettings = {
     ambientOcclusion: true,
     aoIntensity: 1.5,
   },
+  pathTracer: {
+    engine: 'path',
+    samples: 256,
+    bounces: 6,
+    transmissiveBounces: 8,
+    filterGlossy: 0.5,
+    denoise: 0.5,
+    textureSize: 2048,
+    previewSamples: 256,
+    floorColor: '#8c8c8c',
+    floorRoughness: 0.6,
+  },
   camera: {
     mode: 'perspective',
     fov: 40,
@@ -149,5 +184,9 @@ export const DEFAULT_SETTINGS: RenderSettings = {
     far: 1000,
     exposure: 1.0,
     toneMapping: 'ACES',
+    depthOfField: false,
+    fStop: 1.4,
+    autoFocus: true,
+    focusDistance: 5,
   },
 };

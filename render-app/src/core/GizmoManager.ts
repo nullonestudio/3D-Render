@@ -103,7 +103,7 @@ export class GizmoManager {
 
   setVisible(visible: boolean): void {
     this.transformControls.enabled = visible;
-    this.transformControls.getHelper().visible = visible;
+    this.transformControls.getHelper().visible = visible && !!this._target; // nothing attached: nothing to show
   }
 
   dispose(): void {

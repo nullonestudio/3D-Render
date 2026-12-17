@@ -3,6 +3,7 @@ import { appState } from '../app/state';
 import { CameraManager, ViewPreset } from '../core/CameraManager';
 import { TextureSlotUI } from './TextureSlotUI';
 import { syncAllMaterials } from '../textures/TextureSlots';
+import { usesGraph } from '../graph/applyGraph';
 import { escapeHtml } from './escape';
 import { icon } from './icons';
 import { prefs, savePrefs } from './prefs';
@@ -113,6 +114,9 @@ export class Panel {
   private _onRender?: () => void;
   private _onViewPreset?: (preset: ViewPreset) => void;
   private _onFrame?: () => void;
+  private _onMaterialSelect?: (name: string | null) => void;
+  private _onOpenGraph?: () => void;
+  private _selectedMaterial: string | null = null;
   private _syncQueued = false;
 
   constructor() {
@@ -142,6 +146,31 @@ export class Panel {
   setSceneRoot(root: THREE.Object3D | null): void {
     this._sceneRoot = root;
     this._textureSlotUI.setSceneRoot(root);
+  }
+
+  onMaterialSelect(fn: (name: string | null) => void): void { this._onMaterialSelect = fn; fn(this._selectedMaterial); }
+  onOpenGraph(fn: () => void): void { this._onOpenGraph = fn; }
+
+  private _setMaterial(name: string | null): void {
+    this._selectedMaterial = name;
+    this._textureSlotUI.setSelectedMaterial(name);
+    this._onMaterialSelect?.(name);
+    this._refreshGraphCard();
+  }
+
+  /** The graph replaces the texture slots, so say so where the slots are. */
+  private _refreshGraphCard(): void {
+    const st = this._selectedMaterial ? appState.settings.textures.byMaterial[this._selectedMaterial] : undefined;
+    const on = usesGraph(st);
+    const card = this._el.querySelector('#graph-card') as HTMLElement;
+    card.hidden = !this._selectedMaterial;
+    card.classList.toggle('on', on);
+    card.querySelector('p')!.textContent = on
+      ? 'Driven by its node graph. The texture slots below are not used.'
+      : st?.graph ? 'Has a node graph, currently switched off.'
+        : 'Build this material from nodes: patterns, masks, clear coat, glass and more.';
+    card.querySelector('button span')!.textContent = st?.graph ? 'Edit graph' : 'Open graph editor';
+    (this._el.querySelector('#texture-slots-mount') as HTMLElement).classList.toggle('graph-driven', on);
   }
 
   onPickModeToggle(fn: (active: boolean) => void): void { this._onPickModeToggle = fn; }
@@ -204,7 +233,7 @@ export class Panel {
     if (matNames.length === 0) {
       sel.innerHTML = `<option value="">No materials — import a model</option>`;
       sel.disabled = true;
-      this._textureSlotUI.setSelectedMaterial(null);
+      this._setMaterial(null);
       return;
     }
 
@@ -216,7 +245,7 @@ export class Panel {
 
     const target = matNames.includes(currentVal) ? currentVal : matNames[0];
     sel.value = target;
-    this._textureSlotUI.setSelectedMaterial(target);
+    this._setMaterial(target);
   }
 
   selectMaterialByName(name: string): void {
@@ -225,7 +254,7 @@ export class Panel {
     for (let i = 0; i < sel.options.length; i++) {
       if (sel.options[i].value === name) {
         sel.selectedIndex = i;
-        this._textureSlotUI.setSelectedMaterial(name);
+        this._setMaterial(name);
         this.selectTab('material');
         return;
       }
@@ -253,7 +282,7 @@ export class Panel {
         slider('light.azimuth', 'Azimuth', 0, 360, 1, '°'),
         slider('light.elevation', 'Elevation', 5, 90, 1, '°'),
         slider('light.shadowSoftness', 'Softness', 1, 8, 0.2, '', 'Shadow blur radius; also the area-light size in final renders'),
-        toggle('light.groundVisible', 'Ground shadow catcher', 'Invisible ground plane that only receives shadows'),
+        toggle('light.groundVisible', 'Ground', 'Lit and Raster: an invisible plane that only receives shadows. Path traced: a real studio floor.'),
       ].join('')),
       section('env', 'Environment', [
         `<div class="field"><span class="field-label">HDRI</span>
@@ -276,6 +305,10 @@ export class Panel {
             <select id="p-mat-select" aria-label="Active material" disabled><option value="">No materials — import a model</option></select>
             <button id="btn-pick-mat" class="btn btn-icon" title="Pick a material by clicking the model (Esc to cancel)">${icon('target', 15)}</button>
           </div>
+        </div>
+        <div class="graph-card" id="graph-card" hidden>
+          <p></p>
+          <button class="btn" id="btn-open-graph">${icon('nodes', 14)}<span>Open graph editor</span><kbd>G</kbd></button>
         </div>
         ${select('textures.viewportMaxSize', 'Texture cap', [[1024, '1024 px'], [2048, '2048 px'], [4096, '4096 px'], ['original', 'Full resolution']], 'auto')}
         <p class="hint">Viewport only. Final renders always use full-resolution textures.</p>
@@ -305,6 +338,14 @@ export class Panel {
         <p class="hint inline-hint" id="fov-mm"></p>
         ${slider('camera.exposure', 'Exposure', 0.1, 5, 0.05)}
         ${select('camera.toneMapping', 'Tone mapping', [['ACES', 'ACES Filmic'], ['AgX', 'AgX'], ['Neutral', 'Khronos Neutral'], ['None', 'None (linear)']])}`),
+      section('dof', 'Depth of Field', `
+        <p class="hint">Path-traced renders only. Blurs what is out of focus, like a real lens.</p>
+        ${toggle('camera.depthOfField', 'Enable')}
+        <div data-show-if="dof">
+          ${slider('camera.fStop', 'f-stop', 0.1, 16, 0.1, '', 'Lower = wider aperture = stronger blur')}
+          ${toggle('camera.autoFocus', 'Focus on orbit center', 'Keeps the point you orbit around sharp')}
+        </div>
+        <div data-show-if="manual-focus">${slider('camera.focusDistance', 'Distance', 0.1, 20, 0.05)}</div>`),
       section('bookmarks', 'Bookmarks', `
         <form class="bookmark-form" id="bookmark-form">
           <input type="text" id="p-bookmark-name" placeholder="Bookmark name" maxlength="40" aria-label="Bookmark name">
@@ -322,10 +363,23 @@ export class Panel {
           <div class="field"><span class="field-label">Height</span><div class="field-control"><div class="num-wrap wide"><input type="number" class="num" data-bind="quality.customHeight" data-type="number" min="${MIN_OUTPUT_DIM}" max="${MAX_OUTPUT_DIM}" step="1"><span class="unit">px</span></div></div></div>
         </div>
         ${toggle('quality.transparentBackground', 'Transparent background', 'PNG with alpha; the background is removed')}`),
-      section('quality', 'Quality', `
+      section('engine', 'Renderer', `
+        ${segmented('pathTracer.engine', 'Engine', [['path', 'Path traced'], ['raster', 'Raster']])}
+        <p class="hint" id="engine-hint"></p>
+        <div data-show-if="path">
+          ${segmented('pathTracer.samples', 'Samples', [[64, '64'], [256, '256'], [1024, '1K'], [4096, '4K']], 'number')}
+          ${slider('pathTracer.denoise', 'Denoise', 0, 1, 0.05, '', 'Smooths the remaining grain. Fades out by itself as samples increase.')}
+          ${slider('pathTracer.bounces', 'Bounces', 1, 16, 1, '', 'How often light bounces between surfaces. 4–8 suits most scenes.')}
+          ${slider('pathTracer.transmissiveBounces', 'Glass depth', 0, 24, 1, '', 'Extra bounces for light passing through glass. Raise it if glass looks dark.')}
+          ${slider('pathTracer.filterGlossy', 'Speckle filter', 0, 1, 0.05, '', 'Softens indirect mirror reflections to remove bright dots')}
+          ${select('pathTracer.textureSize', 'Texture size', [[1024, '1024 px'], [2048, '2048 px'], [4096, '4096 px']], 'number')}
+          ${select('pathTracer.previewSamples', 'Viewport limit', [[64, '64 samples'], [256, '256 samples'], [1024, '1024 samples'], [4096, '4096 samples']], 'number')}
+          <div data-show-if="floor">${color('pathTracer.floorColor', 'Floor color')}${slider('pathTracer.floorRoughness', 'Floor roughness', 0, 1, 0.05)}</div>
+        </div>`),
+      `<div data-show-if="raster">` + section('quality', 'Raster Quality', `
         ${segmented('quality.pixelQuality', 'Samples', [[1, '1'], [4, '4'], [16, '16'], [64, '64']], 'number')}
         <p class="hint">More samples = smoother edges and softer shadows, slower render.</p>
-        ${select('quality.atlasQuality', 'Shadow detail', [['low', 'Low'], ['medium', 'Medium'], ['high', 'High'], ['ultra', 'Ultra']])}`),
+        ${select('quality.atlasQuality', 'Shadow detail', [['low', 'Low'], ['medium', 'Medium'], ['high', 'High'], ['ultra', 'Ultra']])}`) + '</div>',
       `<div class="render-card">
          <div class="render-summary" id="render-summary"></div>
          <button class="btn btn-primary btn-render" id="panel-render-btn">${icon('play')}<span>Render Image</span></button>
@@ -450,12 +504,14 @@ export class Panel {
     // Material selection
     root.querySelector('#p-mat-select')?.addEventListener('change', e => {
       const val = (e.target as HTMLSelectElement).value;
-      this._textureSlotUI.setSelectedMaterial(val || null);
+      this._setMaterial(val || null);
     });
     root.querySelector('#btn-pick-mat')?.addEventListener('click', () => {
       this.setPickingMode(!this._isPickingMode);
       this._onPickModeToggle?.(this._isPickingMode);
     });
+
+    root.querySelector('#btn-open-graph')?.addEventListener('click', () => this._onOpenGraph?.());
 
     // HDRI
     const hdriInput = root.querySelector('#p-env-hdri') as HTMLInputElement;
@@ -539,7 +595,19 @@ export class Panel {
     });
 
     const custom = s.quality.resolution === 'custom' || s.quality.aspectRatio === 'custom';
-    root.querySelectorAll<HTMLElement>('[data-show-if="custom"]').forEach(el => { el.hidden = !custom; });
+    const shown: Record<string, boolean> = {
+      custom,
+      path: s.pathTracer.engine === 'path',
+      raster: s.pathTracer.engine === 'raster',
+      floor: s.light.groundVisible && !s.quality.transparentBackground,
+      dof: s.camera.depthOfField,
+      'manual-focus': s.camera.depthOfField && !s.camera.autoFocus,
+    };
+    root.querySelectorAll<HTMLElement>('[data-show-if]').forEach(el => { el.hidden = !shown[el.dataset.showIf!]; });
+    (root.querySelector('#engine-hint') as HTMLElement).textContent = shown.path
+      ? 'Simulates real light: bounced light, reflections, glass and soft shadows. Preview it live with “Render” in the viewport (8).'
+      : 'Fast real-time renderer. No bounced light or reflections of nearby objects.';
+    this._refreshGraphCard();
 
     const fovMM = root.querySelector('#fov-mm');
     if (fovMM) {
@@ -560,7 +628,9 @@ export class Panel {
     const mp = (w * h) / 1e6;
     el.innerHTML = `
       <div class="summary-main">${w} × ${h}<span> px</span></div>
-      <div class="summary-sub">${mp.toFixed(1)} MP · ${s.quality.pixelQuality} sample${s.quality.pixelQuality > 1 ? 's' : ''} · ${tiles} tile${tiles > 1 ? 's' : ''}${s.quality.transparentBackground ? ' · alpha' : ''}</div>`;
+      <div class="summary-sub">${mp.toFixed(1)} MP · ${s.pathTracer.engine === 'path'
+        ? `path traced · ${s.pathTracer.samples} samples`
+        : `${s.quality.pixelQuality} sample${s.quality.pixelQuality > 1 ? 's' : ''} · ${tiles} tile${tiles > 1 ? 's' : ''}`}${s.quality.transparentBackground ? ' · alpha' : ''}</div>`;
   }
 
   // ---------------------------------------------------------------- light dial

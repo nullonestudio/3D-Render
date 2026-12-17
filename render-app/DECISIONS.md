@@ -81,3 +81,18 @@ This file records every ambiguous choice made during implementation, per the REA
 ## D-020: Snug camera framing and auto 16:9 aspect ratio
 **Context:** In 1:1 square output, wide parts left roughly two-thirds of the 8K canvas empty.
 **Decision:** In `CameraManager.frameModel`, replaced the oversized `maxDim * 1.8` bounding cube distance with exact view-frustum projection calculation using a tight 1.15 padding factor. When an FBX model is imported with width > 1.25× height, the app automatically switches to `16:9` so the wide part fills the frame. Added live Surface finish sliders (Roughness, Metalness) to the Properties Panel.
+
+## D-021: Path tracer built on three-gpu-pathtracer 0.0.23
+**Context:** Arnold-like output needs global illumination, true reflections and refraction. 0.0.24 requires three >= 0.180, so 0.0.23 is used; `PathTraceEngine` relies on some of its private fields.
+**Decision:** One `PathTraceEngine` is shared by the viewport and final renders. Its shader is compiled once with every needed feature on (the library would compile up to three times and again for ortho / DOF / transparency). The sun direction is jittered per sample for soft shadows. There is no shadow catcher, so "Ground" becomes a real floor; it is left out with a transparent background.
+
+## D-022: Material graphs are baked to textures
+**Context:** The path tracer cannot run custom material shaders.
+**Decision:** Graphs compile to GLSL and are rendered into ordinary maps over the 0-1 UV square (`GraphBaker`), then bound to `MeshPhysicalMaterial`. Viewport, raster and path-traced output therefore match. Consequences: view-dependent nodes (Fresnel) are not offered, detail is limited by the graph's map size, and models need UVs.
+
+## D-023: Noise-aware denoiser
+**Decision:** `Denoiser` compares the image with a snapshot of its earlier samples to measure the noise in each pixel, and filters (a-trous) only as strongly as that. Surface color is divided out first so textures stay sharp. With depth of field the sharp color/normal guides are not used, because they would undo the blur.
+
+## D-024: FBX emission strength
+**Context:** Blender exports "white emission, strength 0". The importer dropped the strength, so every Blender model glowed white and looked washed out.
+**Decision:** Emissive color is multiplied by its strength on import.

@@ -20,6 +20,13 @@ import { showToast } from '../ui/toast';
 import { getRenderAspect, getOutputSize } from '../render/output';
 import { ViewportOverlay, ShadingMode } from '../ui/ViewportOverlay';
 import type { ViewPreset } from '../core/CameraManager';
+import { GraphEditor } from '../ui/GraphEditor';
+import { RenderView } from '../ui/RenderView';
+import { graphBaker } from '../graph/GraphBaker';
+import { MaterialBall } from '../graph/MaterialBall';
+import { syncAllMaterials } from '../textures/TextureSlots';
+import type { PathTraceEngine, PathTraceSource } from '../pathtrace/PathTraceEngine';
+import type { PathTraceViewport } from '../pathtrace/PathTraceViewport';
 
 async function extractDroppedFiles(dataTransfer: DataTransfer): Promise<{ file: File; path: string }[]> {
   const items = dataTransfer.items;
@@ -83,7 +90,7 @@ export class App {
   private _loading: LoadingOverlay;
   private _toolbar: Toolbar;
   private _textureReport: TextureReport;
-  private _offlineRenderer: OfflineRenderer | null = null;
+  private _offlineRenderer: { cancel(): void } | null = null;
   private _isRendering = false;
   private _currentModel: THREE.Group | null = null;
 
@@ -108,7 +115,15 @@ export class App {
   // Viewport UI
   private _overlay: ViewportOverlay;
   private _shading: ShadingMode = 'lit';
-  private _shadingMaterials: Record<Exclude<ShadingMode, 'lit'>, THREE.Material>;
+  private _shadingMaterials: Record<Exclude<ShadingMode, 'lit' | 'path'>, THREE.Material>;
+  private _graphEditor: GraphEditor;
+  private _renderView = new RenderView();
+  private _ball: MaterialBall | null = null;
+
+  // Path tracer, created on first use. "Stale" after a GPU reset: its textures are gone.
+  private _pathTracer: { engine: PathTraceEngine; live: PathTraceViewport } | null = null;
+  private _pathTracerLoading: Promise<void> | null = null;
+  private _pathTracerStale = false;
   private _showSafeFrame = true;
   private _pickTip: HTMLElement;
   private _overrideBackdrop = new THREE.Color(0x2b2f36);
@@ -134,7 +149,10 @@ export class App {
 
     const viewportContainer = document.createElement('div');
     viewportContainer.id = 'viewport-container';
-    mainArea.appendChild(viewportContainer);
+    const column = document.createElement('div');
+    column.id = 'viewport-column';
+    column.appendChild(viewportContainer);
+    mainArea.appendChild(column);
 
     // Safe-frame overlay
     this._safeFrame = document.createElement('div');
@@ -181,6 +199,7 @@ export class App {
     // ---- Core systems ----
     this._viewportRenderer = new ViewportRenderer(viewportContainer);
     textureLibrary.setRenderer(this._viewportRenderer.renderer);
+    graphBaker.setRenderer(this._viewportRenderer.renderer);
 
     this._sceneManager = new SceneManager();
     this._panel.setSceneRoot(this._sceneManager.modelRoot);
@@ -200,6 +219,29 @@ export class App {
       this._sceneManager.scene,
       this._cameraManager.controls
     );
+
+    // ---- Material graph editor ----
+    this._graphEditor = new GraphEditor({
+      getMaterial: name => this._findMaterial(name),
+      apply: () => {
+        this._pathTracer?.live.hold();
+        // During a final render the scene holds full-resolution maps; it re-syncs when done
+        return this._isRendering ? Promise.resolve()
+          : syncAllMaterials(this._sceneManager.modelRoot, appState.settings.textures.viewportMaxSize);
+      },
+      renderBall: name => {
+        const mat = this._findMaterial(name);
+        if (!mat || this._isRendering || this._viewportRenderer.contextLost) return null;
+        this._ball ??= new MaterialBall(this._viewportRenderer.renderer);
+        return this._ball.render(mat, this._sceneManager.scene.environment, appState.settings.environment.intensity);
+      },
+      onVisibility: open => {
+        this._toolbar.setGraphOpen(open);
+        const edited = Object.values(appState.settings.textures.byMaterial).some(m => m.graph);
+        this._overlay.setEmptyState(!open && !this._currentModel && !edited);
+      },
+    });
+    column.appendChild(this._graphEditor.element);
 
     // ---- GPU context loss / restore ----
     this._setupContextLossHandling(viewportContainer);
@@ -224,7 +266,11 @@ export class App {
     this._toolbar.onTogglePanel(() => this._panel.toggleCollapsed());
     this._toolbar.onOutputClick(() => this._panel.selectTab('render'));
 
+    this._toolbar.onToggleGraph(() => this._graphEditor.toggle());
+
     // ---- Panel hooks ----
+    this._panel.onMaterialSelect(name => this._graphEditor.setMaterial(name));
+    this._panel.onOpenGraph(() => this._graphEditor.open());
     this._panel.onRender(() => this._toggleRender());
     this._panel.onFrame(() => this._frameModel());
     this._panel.onViewPreset(v => this._cameraManager.setView(v));
@@ -299,7 +345,7 @@ export class App {
     // ---- HDRI change event ----
     window.addEventListener('hdri-changed', (e: Event) => {
       const detail = (e as CustomEvent).detail;
-      if (detail?.url) this._envManager.loadHDRI(detail.url, detail.fileName);
+      if (detail?.url) this._envManager.loadHDRI(detail.url, detail.fileName).then(() => this._graphEditor.refreshBall());
     });
 
     // ---- Frame model event ----
@@ -313,6 +359,7 @@ export class App {
     }).observe(viewportContainer);
 
     appState.subscribe(() => {
+      this._pathTracer?.live.hold();
       this._updateSafeFrame();
       this._toolbar.setOutputSummary(this._outputLabel());
     });
@@ -331,13 +378,14 @@ export class App {
 
     // Placeholder cube
     const cubeGeo = new THREE.BoxGeometry(1, 1, 1);
-    const cubeMat = new THREE.MeshStandardMaterial({ color: 0x888888, roughness: 0.5, metalness: 0.3 });
+    const cubeMat = new THREE.MeshPhysicalMaterial({ name: 'Default', color: 0x888888, roughness: 0.5, metalness: 0.3 });
     const cube = new THREE.Mesh(cubeGeo, cubeMat);
     cube.castShadow = true;
     cube.receiveShadow = true;
     cube.position.y = 0.5;
     cube.name = '__placeholder__';
     this._sceneManager.modelRoot.add(cube);
+    this._panel.updateMaterials([cubeMat.name]); // so graphs can be tried without a model
 
     // Load default HDRI
     this._loading.update(0.3, 'Loading environment...');
@@ -365,6 +413,7 @@ export class App {
     let giveUpTimer = 0;
 
     this._viewportRenderer.onContextLost(() => {
+      this._pathTracerStale = true;
       // An offline render can't continue without the GPU; it will report the error itself.
       if (this._isRendering) this._offlineRenderer?.cancel();
       banner.hidden = false;
@@ -382,6 +431,9 @@ export class App {
       window.clearTimeout(giveUpTimer);
       try {
         this._envManager.rebuildAfterContextRestore();
+        graphBaker.invalidate();
+        syncAllMaterials(this._sceneManager.modelRoot, appState.settings.textures.viewportMaxSize)
+          .then(() => this._graphEditor.refreshBall());
         banner.hidden = true;
         showToast('Viewport recovered after a graphics driver reset.', 'success');
       } catch (err) {
@@ -473,6 +525,8 @@ export class App {
     this._sceneManager.modelRoot.updateMatrixWorld(true);
     commandStack.clear();
 
+    graphBaker.releaseMatching(() => true);
+
     this._loading.show('Importing FBX & Textures');
 
     try {
@@ -505,6 +559,7 @@ export class App {
       const matNames = this._collectMaterialNames(result.object);
       this._panel.setSceneRoot(this._sceneManager.modelRoot);
       this._panel.updateMaterials(matNames);
+      this._graphEditor.refresh();
 
       // Surface texture report banner
       this._textureReport.show(result.report);
@@ -568,6 +623,7 @@ export class App {
       const matNames = this._collectMaterialNames(result.object);
       this._panel.setSceneRoot(this._sceneManager.modelRoot);
       this._panel.updateMaterials(matNames);
+      this._graphEditor.refresh();
 
       // Update texture report
       this._textureReport.show(result.report);
@@ -594,6 +650,95 @@ export class App {
     return Array.from(set);
   }
 
+  private _findMaterial(name: string): THREE.MeshPhysicalMaterial | null {
+    let found: THREE.MeshPhysicalMaterial | null = null;
+    this._sceneManager.modelRoot.traverse(o => {
+      if (found || !(o instanceof THREE.Mesh)) return;
+      const mats: THREE.Material[] = Array.isArray(o.material) ? o.material : [o.material];
+      found = (mats.find(m => m.name === name && m instanceof THREE.MeshPhysicalMaterial) as THREE.MeshPhysicalMaterial) ?? null;
+    });
+    return found;
+  }
+
+  private get _pathTraceSource(): PathTraceSource {
+    return {
+      modelRoot: this._sceneManager.modelRoot,
+      light: this._sceneManager.mainLight,
+      equirect: this._envManager.equirect,
+      settings: appState.settings,
+      focusTarget: this._cameraManager.controls.target,
+    };
+  }
+
+  private async _ensurePathTracer(): Promise<{ engine: PathTraceEngine; live: PathTraceViewport }> {
+    if (this._pathTracer && this._pathTracerStale) {
+      this._pathTracer.live.dispose();
+      this._pathTracer.engine.dispose();
+      this._pathTracer = null;
+    }
+    if (!this._pathTracer) {
+      this._pathTracerLoading ??= (async () => {
+        const m = await import('../pathtrace');
+        const engine = new m.PathTraceEngine(this._viewportRenderer.renderer);
+        this._pathTracer = { engine, live: new m.PathTraceViewport(this._viewportRenderer.renderer, engine) };
+        this._pathTracerStale = false;
+      })().finally(() => { this._pathTracerLoading = null; });
+      await this._pathTracerLoading;
+    }
+    return this._pathTracer!;
+  }
+
+  private async _renderPathTraced(): Promise<void> {
+    const view = this._renderView;
+    const { w, h } = getOutputSize(appState.settings);
+    this._beginRender();
+    let job: { cancel(): void; finishNow(): void } | null = null;
+    let wanted: 'cancel' | 'finishNow' | null = null; // clicked while the path tracer was still loading
+    const ask = (what: 'cancel' | 'finishNow') => { wanted = what; job?.[what](); };
+    this._offlineRenderer = { cancel: () => ask('cancel') };
+    view.open(w, h, { finish: () => ask('finishNow'), cancel: () => ask('cancel') });
+
+    let outcome: 'done' | 'cancelled' | 'error' = 'error';
+    let errorMessage = '';
+    try {
+      const [{ engine }, { PathTraceRenderer }] = await Promise.all([this._ensurePathTracer(), import('../pathtrace')]);
+      const renderer = new PathTraceRenderer(engine);
+      job = renderer;
+      if (wanted) renderer[wanted as 'cancel' | 'finishNow']();
+      outcome = await renderer.render(
+        this._viewportRenderer.renderer, this._sceneManager.scene, this._pathTraceSource,
+        this._cameraManager.activeCamera, p => view.update(p),
+      );
+    } catch (err) {
+      console.error('Path-traced render failed:', err);
+      errorMessage = (err as Error).message;
+    } finally {
+      this._pathTracer?.live.restart();
+      this._endRender();
+    }
+    if (outcome === 'done') view.done('Done. Saved as PNG to your downloads.');
+    else view.dismiss();
+    if (outcome === 'cancelled') showToast('Render cancelled.', 'info');
+    if (outcome === 'error') showToast(`Render error: ${errorMessage || 'unknown error'}`, 'error', 8000);
+  }
+
+  private _beginRender(): void {
+    this._isRendering = true;
+    this._toolbar.setRenderState(true);
+    this._panel.setRenderState(true);
+    this._gizmoManager.setVisible(false);
+    this._viewportRenderer.suspend();
+  }
+
+  private _endRender(): void {
+    this._isRendering = false;
+    this._offlineRenderer = null;
+    this._toolbar.setRenderState(false);
+    this._panel.setRenderState(false);
+    this._gizmoManager.setVisible(true);
+    this._viewportRenderer.startLoop(() => this._tick());
+  }
+
   private async _toggleRender(): Promise<void> {
     if (this._isRendering) {
       // Just request cancellation; cleanup happens once, below, when render() resolves.
@@ -603,11 +748,9 @@ export class App {
       return;
     }
 
-    this._isRendering = true;
-    this._toolbar.setRenderState(true);
-    this._panel.setRenderState(true);
-    this._gizmoManager.setVisible(false);
-    this._viewportRenderer.stopLoop();
+    if (appState.settings.pathTracer.engine === 'path') return this._renderPathTraced();
+
+    this._beginRender();
     const renderer = new OfflineRenderer();
     this._offlineRenderer = renderer;
 
@@ -630,12 +773,7 @@ export class App {
     } catch (err) {
       errorMessage = (err as Error).message;
     } finally {
-      this._isRendering = false;
-      this._offlineRenderer = null;
-      this._toolbar.setRenderState(false);
-      this._panel.setRenderState(false);
-      this._gizmoManager.setVisible(true);
-      this._viewportRenderer.startLoop(() => this._tick());
+      this._endRender();
       this._loading.hide();
     }
 
@@ -657,6 +795,10 @@ export class App {
   }
 
   private _onKey(e: KeyboardEvent): void {
+    if (this._renderView.isOpen) { // modal: no viewport hotkeys behind it
+      if (e.key === 'Escape') this._renderView.close();
+      return;
+    }
     // Esc always works: close help, cancel pick mode
     if (e.key === 'Escape') {
       if (this._overlay.helpOpen) { this._overlay.hideHelp(); return; }
@@ -703,7 +845,7 @@ export class App {
       return;
     }
 
-    const shadingKeys: Record<string, ShadingMode> = { '4': 'wire', '5': 'clay', '6': 'lit', '7': 'uv' };
+    const shadingKeys: Record<string, ShadingMode> = { '4': 'wire', '5': 'clay', '6': 'lit', '7': 'uv', '8': 'path' };
     if (shadingKeys[e.key] && !e.code.startsWith('Numpad')) {
       this._overlay.setShading(shadingKeys[e.key]);
       return;
@@ -731,6 +873,9 @@ export class App {
       case 'n':
         this._panel.toggleCollapsed();
         break;
+      case 'g':
+        this._graphEditor.toggle();
+        break;
       case '?':
       case '/': // some keyboards / synthetic events report Shift+/ as '/'
         if (e.key === '?' || e.shiftKey) this._overlay.toggleHelp();
@@ -749,7 +894,12 @@ export class App {
     if (tc.camera !== camera) tc.camera = camera;
     this._drawAxes();
 
-    if (this._shading === 'lit') {
+    let trace: string | undefined;
+    if (this._shading === 'path') {
+      const traced = this._tickPathTraced(tc.getHelper());
+      trace = traced.label;
+      if (!traced.shown) renderer.render(scene, camera);
+    } else if (this._shading === 'lit') {
       renderer.render(scene, camera);
       this._stat.tris = renderer.info.render.triangles;
       this._stat.calls = renderer.info.render.calls;
@@ -789,10 +939,40 @@ export class App {
         drawCalls: this._stat.calls,
         textures: renderer.info.memory.textures,
         outputLabel: this._outputLabel(),
+        trace,
       });
       this._stat.frames = 0;
       this._stat.last = now;
     }
+  }
+
+  private _tickPathTraced(gizmo: THREE.Object3D): { shown: boolean; label: string } {
+    if (!this._pathTracer || this._pathTracerStale) {
+      if (!this._pathTracerLoading) {
+        this._ensurePathTracer().catch(err => this._livePathTracingFailed(err));
+      }
+      return { shown: false, label: 'Loading path tracer…' };
+    }
+    const { live } = this._pathTracer;
+    if (this._gizmoManager.isDragging) live.hold(); // rebuild the ray-tracing structure once, at the end
+    try {
+      const shown = live.tick(this._pathTraceSource, this._cameraManager.camera, gizmo);
+      const { compiling, samples } = live.status;
+      const limit = appState.settings.pathTracer.previewSamples;
+      return {
+        shown,
+        label: compiling ? 'Compiling path tracer…' : shown ? `<b>${samples}</b> / ${limit} samples` : 'Path tracing…',
+      };
+    } catch (err) {
+      this._livePathTracingFailed(err);
+      return { shown: false, label: '' };
+    }
+  }
+
+  private _livePathTracingFailed(err: unknown): void {
+    console.error('Live path tracing failed:', err);
+    this._overlay.setShading('lit');
+    showToast(`Live path tracing stopped: ${(err as Error).message}`, 'error', 7000);
   }
 
   private _outputLabel(): string {

@@ -281,10 +281,11 @@ function convertMaterial(mat: THREE.Material): THREE.Material {
       }
     }
 
-    const stdMat = new THREE.MeshStandardMaterial({
+    const stdMat = new THREE.MeshPhysicalMaterial({
       name: mat.name || 'Material',
       color: baseColor,
-      emissive: matAny.emissive?.clone() ?? new THREE.Color(0, 0, 0),
+      // Color × strength: Blender exports "white, strength 0" for surfaces that don't glow
+      emissive: (matAny.emissive?.clone() ?? new THREE.Color(0, 0, 0)).multiplyScalar(matAny.emissiveIntensity ?? 1),
       transparent: mat.transparent,
       opacity: mat.opacity,
       side: mat.side,

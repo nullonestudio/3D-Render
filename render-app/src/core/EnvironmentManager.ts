@@ -107,6 +107,11 @@ export class EnvironmentManager {
     }
   }
 
+  /** The loaded HDRI in its original equirectangular form (null for the built-in fallback room). */
+  get equirect(): THREE.Texture | null {
+    return this._sharpTexture;
+  }
+
   /**
    * After a WebGL context restore the prefiltered (PMREM) environment is gone: it only
    * existed in GPU render targets. The source HDRI is a DataTexture whose pixels are still
